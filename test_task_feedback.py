@@ -21,9 +21,23 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
             config = mod.PluginConfig()
             ctx = types.SimpleNamespace(logger=Mock())
         self.bot = object.__new__(Bot)
+        self.wake = AsyncMock(return_value={'success': True, 'queued': True})
+        self.bot.ctx.maisaka = types.SimpleNamespace(proactive=types.SimpleNamespace(trigger=self.wake))
         self.bot._tasks = {}; self.bot._latest_by_stream = {}; self.bot._runners = {}
         self.task = mod.DrawTask('1234abcd', 'chat-a', 'test prompt', 'user')
         self.bot._remember_task(self.task)
+
+    def _assert_terminal_wake(self, task, outcome):
+        self.wake.assert_awaited_once()
+        payload = self.wake.await_args.kwargs
+        self.assertIn(outcome, payload['intent'])
+        self.assertTrue(payload['reason'])
+        self.wake.assert_called_once_with(
+            stream_id=task.stream_id,
+            intent=payload['intent'],
+            reason=payload['reason'],
+            metadata={'draw_task_id': task.task_id, 'draw_status': task.status},
+        )
 
     async def test_current_and_legacy_snapshots_replace_old_queue_state(self):
         for key in ('items', 'messages'):
@@ -48,25 +62,122 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
         self.assertIsNone(await self.bot.configure_planner(session_id='chat-a', items=[]))
         self.assertIsNone(await self.bot.configure_planner(session_id='chat-b', items=[]))
 
-    async def test_send_confirmation_controls_terminal_status(self):
+    async def test_send_confirmation_controls_terminal_status_and_wake(self):
+        from maibot_sdk.context import PluginContext
+        from test_tool_context import SOURCE_PNG, tool_context
+
         entered, release = asyncio.Event(), asyncio.Event()
-        async def send(*args):
-            entered.set()
-            await release.wait()
+        calls = []
+
+        async def rpc(method, plugin_id, payload):
+            self.assertEqual((method, plugin_id), ('cap.call', 'neko.draw'))
+            calls.append(payload)
+            if payload['capability'] == 'send.image':
+                entered.set()
+                await release.wait()
+                return {'success': True}
+            self.assertEqual(payload['capability'], 'maisaka.proactive.trigger')
+            return {'success': True, 'queued': True}
+
+        async def generate(prompt, task):
+            task.touch('running')
+            return SOURCE_PNG, 'openai'
+
+        self.bot.ctx = PluginContext('neko.draw', rpc_call=rpc)
+        self.bot._generate = generate
+        submitted = await self.bot.draw(
+            prompt='draw this scene', _host_context=tool_context('draw-request'), stream_id='foreign',
+        )
+        self.assertTrue(submitted['success'])
+        task = self.bot._latest_task('draw-request')
+        runner = self.bot._runners[task.task_id]
+        try:
+            await asyncio.wait_for(entered.wait(), 2)
+            self.assertEqual(task.status, 'running')
+            self.assertEqual([call['capability'] for call in calls], ['send.image'])
+        finally:
+            release.set()
+            await runner
+        self.assertEqual(task.status, 'succeeded')
+        self.assertEqual([call['capability'] for call in calls], ['send.image', 'maisaka.proactive.trigger'])
+        sent, wake = (call['args'] for call in calls)
+        self.assertEqual(sent['stream_id'], task.stream_id)
+        self.assertTrue(sent['sync_to_maisaka_history'])
+        self.assertEqual(wake['stream_id'], task.stream_id)
+        self.assertEqual(wake['metadata'], {'draw_task_id': task.task_id, 'draw_status': 'succeeded'})
+        self.assertIn('图片已发送', wake['intent'])
+
+    async def test_wake_rpc_error_keeps_confirmed_result_without_retry(self):
         self.bot._generate = AsyncMock(return_value=(b'image', 'openai'))
-        self.bot._send = send
-        self.task.touch('running')
-        runner = asyncio.create_task(self.bot._run_task(self.task))
-        await entered.wait()
-        self.assertEqual(self.task.status, 'running')
-        release.set()
-        await runner
-        self.assertEqual(self.task.status, 'succeeded')
-        self.bot._send = AsyncMock(side_effect=RuntimeError('delivery failed'))
-        self.task.touch('running')
+        self.bot._send = AsyncMock(return_value=None)
+        self.wake.side_effect = TimeoutError('wake RPC timed out')
         await self.bot._run_task(self.task)
-        self.assertEqual(self.task.status, 'unknown')
-        self.assertIn('不自动补发', self.task.summary())
+        await self.bot._notify_completion(self.task, '图片已发送。')
+        self.assertEqual(self.task.status, 'succeeded')
+        self.assertEqual(self.task.error, '')
+        self.bot._generate.assert_awaited_once()
+        self.bot._send.assert_awaited_once()
+        self._assert_terminal_wake(self.task, '图片已发送')
+
+    async def test_reload_cancels_draw_or_wake_without_replay(self):
+        self.bot._session = None
+        for phase, status, send_count in (
+            ('generation', 'unknown', 0),
+            ('send', 'unknown', 1),
+            ('wake', 'succeeded', 1),
+        ):
+            with self.subTest(phase=phase):
+                self.bot._generate = AsyncMock(return_value=(b'image', 'openai'))
+                self.bot._send = AsyncMock(return_value=None)
+                self.wake.reset_mock(side_effect=True)
+                blocked = {'generation': self.bot._generate, 'send': self.bot._send, 'wake': self.wake}[phase]
+                entered, release = asyncio.Event(), asyncio.Event()
+
+                async def pause(*args, **kwargs):
+                    entered.set()
+                    await release.wait()
+                    return blocked.return_value
+
+                blocked.side_effect = pause
+                task = self.bot._start_task('reload-chat', 'test prompt', 'user')
+                runner = self.bot._runners[task.task_id]
+                task.touch('running')  # The generation stub skips the provider's progress update.
+                try:
+                    await asyncio.wait_for(entered.wait(), 2)
+                    self.assertEqual(task.status, 'succeeded' if phase == 'wake' else 'running')
+                    if phase == 'wake':
+                        for n in range(self.mod.MAX_ADMITTED - 1):
+                            self.assertTrue(self.bot._reserve(f'other-{n}'))
+                        self.assertFalse(self.bot._reserve('over-capacity'))
+                        self.bot._reservations.clear()
+                    await asyncio.wait_for(self.bot.on_config_update('', {}, 'test'), 2)
+                    self.assertTrue(runner.cancelled())
+                finally:
+                    release.set()
+                    if not runner.done():
+                        runner.cancel()
+                    await asyncio.gather(runner, return_exceptions=True)
+
+                self.assertEqual(task.status, status)
+                self.bot._generate.assert_awaited_once()
+                self.assertEqual(self.bot._send.await_count, send_count)
+                if phase == 'wake':
+                    self.assertEqual(task.error, '')
+                    self._assert_terminal_wake(task, '图片已发送')
+                else:
+                    self.wake.assert_not_called()
+
+    async def test_life_task_does_not_wake_planner(self):
+        await self.bot.on_load()
+        self.bot.config.life.enabled = True
+        self.bot.config.life.sessions = [self.task.stream_id]
+        self.task.life_policy = self.mod.life_target_policy(self.bot.config.life)
+        self.bot._generate = AsyncMock(return_value=(b'image', 'openai'))
+        self.bot._send = AsyncMock(return_value=None)
+        await self.bot._run_task(self.task)
+        self.assertEqual(self.task.status, 'succeeded')
+        self.bot._send.assert_awaited_once()
+        self.wake.assert_not_called()
 
     async def test_uncertain_transport_never_retries_or_falls_back(self):
         import aiohttp
@@ -108,7 +219,7 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
                     with self.assertRaises(self.mod.GenerationUncertain):
                         await self.bot._openai_images('edit', self.bot.config.openai, [b'synthetic'])
 
-    async def test_unknown_generation_and_send_cancellation_preserve_unknown(self):
+    async def test_unknown_generation_and_sending_have_distinct_wakes(self):
         self.bot._generate = AsyncMock(side_effect=self.mod.GenerationUncertain('supplier unknown'))
         self.bot._send = AsyncMock()
         self.task.images = [b'secret']
@@ -118,11 +229,17 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
         self.bot._send.assert_not_awaited()
         response = await self.bot.configure_planner(session_id='chat-a', items=[])
         self.assertIn('不要声称成功或确定失败', str(response))
+        self._assert_terminal_wake(self.task, '出图结果未确认')
+
+        self.wake.reset_mock()
+        task = self.mod.DrawTask('87654321', self.task.stream_id, 'another prompt', 'user')
+        self.bot._remember_task(task)
         self.bot._generate = AsyncMock(return_value=(b'image', 'fake'))
-        self.bot._send = AsyncMock(side_effect=asyncio.CancelledError())
-        with self.assertRaises(asyncio.CancelledError):
-            await self.bot._run_task(self.task)
-        self.assertEqual(self.task.status, 'unknown')
+        self.bot._send = AsyncMock(side_effect=RuntimeError('delivery failed'))
+        await self.bot._run_task(task)
+        self.assertEqual(task.status, 'unknown')
+        self.assertIn('不自动补发', task.summary())
+        self._assert_terminal_wake(task, '图已生成，发送结果未确认')
 
     async def test_internal_reference_instructions_not_used_for_history_or_summary(self):
         self.task.prompt = 'internal reference rules'
@@ -208,14 +325,17 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
         self.bot.config.openai.api_key = 'synthetic-secret'
         detail = ('Image dimensions rejected by configured route. Allowed dimensions are '
                   '1024x1024, 1536x1024, or 1024x1536.')
-        for suffix in ('', ' synthetic-secret ' + '\n"\\' * 400):
+        for index, suffix in enumerate(('', ' synthetic-secret ' + '\n"\\' * 400)):
             raw = json.dumps({'error': {'message': detail + suffix}}).encode()
             bounded = self.bot._error_text(raw)
             self.assertLessEqual(len(bounded), 500)
             json.loads(bounded)  # Long escaped diagnostics must stay parseable.
+            task = self.mod.DrawTask(f'{index:08x}', 'chat-a', 'test prompt', 'user')
+            self.bot._remember_task(task)
+            self.wake.reset_mock()
             self.bot._generate = AsyncMock(side_effect=self.mod.PromptRejected('HTTP 400：' + bounded))
             self.bot._send = AsyncMock()
-            await self.bot._run_task(self.task)
+            await self.bot._run_task(task)
             result = await self.bot.draw_status(_host_context=tool_context('chat-a'))
             text = result['content']
             self.assertIn(detail, text)
@@ -223,8 +343,10 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
             reason = text.split('原因：', 1)[1]
             self.assertLessEqual(len(reason), 180)
             self.assertEqual('[已截断]' in text, bool(suffix))
-            self.assertEqual(self.task.status, 'failed')
+            self.assertEqual(task.status, 'failed')
             self.bot._send.assert_not_awaited()
+            self._assert_terminal_wake(task, 'HTTP 400')
+            self.assertNotIn(detail, self.wake.await_args.kwargs['intent'])
 
     async def test_admission_busy_explains_existing_task_or_global_capacity(self):
         from test_tool_context import tool_context

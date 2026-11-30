@@ -18,7 +18,8 @@ for node in NODES:
     if node.args.kwarg:
         node.args.kwarg.annotation = None
 namespace = {'MAX_PROMPT_CHARS': 4000, 'normalize_aspect_ratio': mod.normalize_aspect_ratio,
-             'DRAW_RATIO_HINT': mod.DRAW_RATIO_HINT, 'EDIT_RATIO_HINT': mod.EDIT_RATIO_HINT}
+             'DRAW_RATIO_HINT': mod.DRAW_RATIO_HINT, 'EDIT_RATIO_HINT': mod.EDIT_RATIO_HINT,
+             'SUBMITTED_FEEDBACK': mod.SUBMITTED_FEEDBACK}
 exec(compile(ast.Module(body=NODES, type_ignores=[]), 'plugin.py', 'exec'), namespace)
 namespace['draw'] = namespace['_draw']
 

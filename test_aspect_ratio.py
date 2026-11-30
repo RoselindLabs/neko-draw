@@ -49,6 +49,8 @@ class AspectRatioTests(unittest.IsolatedAsyncioTestCase):
                     for data in self.sources]}}
             if payload['capability'] == 'send.image':
                 return {'success': True}
+            if payload['capability'] == 'maisaka.proactive.trigger':
+                return {'success': True, 'queued': True}
             if payload['capability'] == 'maisaka.context.resolve_image':
                 self.assertEqual(payload['args']['index'], 1)
                 return {'success': True, 'image': {'binary_data_base64': base64.b64encode(self.sources[1]).decode()}}
@@ -201,7 +203,11 @@ class AspectRatioTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(task.source_canvas, (90, 160))
         self.assertEqual(task.aspect_ratio, '9:16')
         self.assertEqual(self.posts[-1][1]['json']['generationConfig']['imageConfig']['aspectRatio'], '9:16')
-        self.assertEqual([call['capability'] for call in self.rpc_calls], ['maisaka.context.resolve_image', 'send.image'])
+        self.assertEqual(
+            [call['capability'] for call in self.rpc_calls],
+            ['maisaka.context.resolve_image', 'send.image', 'maisaka.proactive.trigger'],
+        )
+        self.assertEqual(self.rpc_calls[-1]['args']['stream_id'], task.stream_id)
 
     async def test_invalid_values_fail_before_sources_references_tasks_or_http(self):
         for value in ('', 'auto', '21:9', '9999x9999', '1:0', 1, True, [], {}):
@@ -253,7 +259,7 @@ class AspectRatioTests(unittest.IsolatedAsyncioTestCase):
         _, task = await self.invoke(aspect_ratio='16:9')
         self.assertEqual(task.status, 'unknown')
         self.assertEqual(len(self.posts), 1)
-        self.assertEqual(self.rpc_calls, [])
+        self.assertEqual([call['capability'] for call in self.rpc_calls], ['maisaka.proactive.trigger'])
         self.assertIn('1536x864', task.summary())
 
     async def test_auto_route_fallback_retains_ratio_and_announces_chat_limit(self):

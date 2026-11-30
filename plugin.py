@@ -21,6 +21,7 @@ from PIL import Image
 
 from maibot_sdk import API, Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
+from .draw_task import DrawTask, error_excerpt
 from .source_images import ImageCache, extract, mime_type, resolve_edit_images
 from .public_http import PublicClient, download_public, local_addresses
 from .result_images import MAX_IMAGE_BYTES, decode_image, read_response, validate_image
@@ -146,6 +147,7 @@ def chat_ratio_prompt(prompt: str, ratio: Optional[str]) -> str:
 DRAW_BRIEF = "按描述画一张新图，可画自画像。"
 EDIT_BRIEF = "按要求修改聊天中已有的图片或 GIF。"
 STATUS_BRIEF = "查看当前聊天最近一次绘图的进度或失败原因。"
+SUBMITTED_FEEDBACK = "已提交后台任务；成功时直接发图，结束后把结果带回本会话，无需轮询。以下是提交时的状态。\n"
 DRAW_RATIO_HINT = "仅当前路由已登记画幅能力或明确chat模式时，用户指定优先，否则按画面主动选择aspect_ratio；能力未知应省略，保留配置且不保证画幅。chat仅构图建议，不保证尺寸。"
 EDIT_RATIO_HINT = "用户指定画幅优先；省略时仅已知能力路由应用主源图比例，未知则保留配置并报告未应用。source/明确比例在未知能力路由会拒绝；角色参考不影响画幅，chat仅构图建议。"
 
@@ -165,12 +167,6 @@ def planner_ratio_hints(config) -> tuple[str, str]:
         return unavailable, unavailable + "改图省略时源比例未应用；角色参考不决定画幅。"
     return ("用户指定画幅优先填aspect_ratio；未指定时按画面主动选择比例。省略沿用配置；chat仅构图建议，不保证尺寸。",
             "用户指定画幅优先填aspect_ratio；否则省略或source按第一张聊天源图画布匹配最接近比例，角色参考不影响；chat仅构图建议，不保证尺寸。")
-
-
-def error_excerpt(text: str, limit: int) -> str:
-    """Bound already-redacted diagnostics without silently hiding the cut."""
-    marker = "…[已截断]"
-    return text if len(text) <= limit else text[:limit - len(marker)] + marker
 
 
 def admitted(method):
@@ -295,67 +291,6 @@ class PluginConfig(PluginConfigBase):
     life: LifeConfig = Field(default_factory=LifeConfig)
 
 
-class DrawTask:
-    """一次生图的进度。只放在内存里，重启后清空。"""
-
-    def __init__(self, task_id: str, stream_id: str, prompt: str, user_id: str) -> None:
-        now = time.time()
-        self.task_id = task_id
-        self.stream_id = stream_id
-        self.prompt = prompt
-        self.display_prompt = prompt
-        self.user_id = user_id
-        self.status = "queued"
-        self.images: List[bytes] = []
-        self.attempt = 0
-        self.max_attempts = 1
-        self.provider = ""
-        self.error = ""
-        self.started = now
-        self.updated = now
-        self.terminal_at: Optional[float] = None
-        self.terminal_hint_used = False
-        self.admission_deadline: Optional[float] = None
-        self.life_policy = None
-        self.aspect_ratio: Optional[str] = None
-        self.aspect_ratio_automatic = False
-        self.aspect_ratio_origin = "配置默认"
-        self.aspect_ratio_feedback = ""
-        self.source_canvas: Optional[tuple[int, int]] = None
-
-    def touch(self, status: str, **fields: Any) -> None:
-        if status in {'succeeded', 'failed', 'unknown'} and self.status not in {'succeeded', 'failed', 'unknown'}:
-            self.terminal_at = time.monotonic()
-            self.terminal_hint_used = False
-        self.status = status
-        self.updated = time.time()
-        for key, value in fields.items():
-            setattr(self, key, value)
-
-    def summary(self) -> str:
-        labels = {
-            "queued": "排队",
-            "running": "生成中",
-            "retrying": "重试中",
-            "succeeded": "已发送",
-            "failed": "失败",
-            "unknown": "结果未知（不自动重试或补发）",
-        }
-        lines = [
-            f"任务 {self.task_id}",
-            f"状态：{labels.get(self.status, self.status)}（第 {max(self.attempt, 1)}/{self.max_attempts} 次）",
-            f"提示词：{self.display_prompt[:80]}",
-        ]
-        if self.provider:
-            lines.append(f"接口：{self.provider}")
-        if self.aspect_ratio:
-            lines.append(f"画幅请求：{self.aspect_ratio}（{self.aspect_ratio_origin}）；" +
-                         (self.aspect_ratio_feedback or "按后端能力映射，chat仅构图建议，不保证尺寸"))
-        if self.error:
-            lines.append(f"原因：{error_excerpt(self.error, 180)}")
-        return "\n".join(lines)
-
-
 class NekoDraw(MaiBotPlugin):
     """文生图与图生图，共用后台任务与配置的备选提供商。"""
 
@@ -386,9 +321,12 @@ class NekoDraw(MaiBotPlugin):
     def _reserve(self, stream, *, deadline=None):
         if not hasattr(self, '_reservations'):
             self._reservations = {}
-        occupied = set(self._reservations) | {t.stream_id for t in self._tasks.values()
-                                               if t.status in {'queued', 'running', 'retrying'}}
-        if stream in occupied or len(occupied) >= MAX_ADMITTED:
+        active = {task.task_id: task.stream_id for task in self._tasks.values() if task.is_active}
+        occupied = set(self._reservations) | set(active.values())
+        # Completion RPCs keep their existing runner budget, but the image slot
+        # and same-chat drawing restriction end with the draw itself.
+        completing = self._runners.keys() - active.keys()
+        if stream in occupied or len(occupied) + len(completing) >= MAX_ADMITTED:
             return False
         self._reservations[stream] = (
             self._generation_id(),
@@ -437,7 +375,7 @@ class NekoDraw(MaiBotPlugin):
             await asyncio.gather(*runners, return_exceptions=True)
         # A task cancelled before its coroutine starts never executes finally.
         for task in self._tasks.values():
-            if task.status in {"queued", "running", "retrying"}:
+            if task.is_active:
                 task.touch("failed", error="插件已卸载，任务取消")
             task.images = []
         self._runners.clear()
@@ -810,7 +748,7 @@ class NekoDraw(MaiBotPlugin):
                 message = self._redact(str(exc))
                 errors.append(f"{name}: {message}")
                 self.ctx.logger.warning("生图接口失败：%s", errors[-1][:500])
-        raise RuntimeError("；".join(errors) or "没有可用的生图接口")
+        raise GenerationNotSubmitted("；".join(errors) or "没有可用的生图接口")
 
     async def _send(self, image: bytes, stream_id: str, prompt: str) -> None:
         generation = self._generation_id()
@@ -836,22 +774,23 @@ class NekoDraw(MaiBotPlugin):
         if len(self._tasks) > 30:
             oldest = sorted(self._tasks.values(), key=lambda item: item.started)[:-30]
             for item in oldest:
-                if item.status in {"queued", "running", "retrying"}:
+                if item.is_active:
                     continue
                 self._tasks.pop(item.task_id, None)
                 if self._latest_by_stream.get(item.stream_id) == item.task_id:
                     self._latest_by_stream.pop(item.stream_id, None)
 
+    def _latest_task(self, stream_id: str) -> Optional[DrawTask]:
+        return self._tasks.get(self._latest_by_stream.get(stream_id, ""))
+
     def _active_task(self, stream_id: str) -> Optional[DrawTask]:
-        task_id = self._latest_by_stream.get(stream_id, "")
-        task = self._tasks.get(task_id)
-        if task is not None and task.status in {"queued", "running", "retrying"}:
+        task = self._latest_task(stream_id)
+        if task is not None and task.is_active:
             return task
         return None
 
     def _status_text(self, stream_id: str) -> str:
-        task_id = self._latest_by_stream.get(stream_id, "")
-        task = self._tasks.get(task_id)
+        task = self._latest_task(stream_id)
         if task is None:
             return "当前没有本聊天可核实的内存任务记录；可能尚未创建、已重载或已淘汰。不能据历史提交回执判断仍在排队或已成功。"
         return task.summary()
@@ -898,8 +837,7 @@ class NekoDraw(MaiBotPlugin):
                     return {'success': True, 'status': task.status if task else 'unknown', 'task_id': task_id}
                 if not self._current(generation) or not self._life_policy_current(policy):
                     return {'success': False, 'status': 'cancelled'}
-                task = DrawTask(task_id, session, body['prompt'], 'neko.life')
-                task.generation = generation
+                task = DrawTask(task_id, session, body['prompt'], 'neko.life', generation=generation)
                 task.admission_deadline = deadline
                 task.life_policy = policy
                 task.max_attempts = self.config.general.retry_times + 1
@@ -940,8 +878,7 @@ class NekoDraw(MaiBotPlugin):
             if owned:
                 self._reservations.pop(stream_id, None)
             raise AdmissionExpired
-        task = DrawTask(uuid.uuid4().hex[:8], stream_id, prompt, user_id)
-        task.generation = self._generation_id()
+        task = DrawTask(uuid.uuid4().hex[:8], stream_id, prompt, user_id, generation=generation)
         task.admission_deadline = deadline
         task.images = images or []
         task.aspect_ratio = aspect_ratio
@@ -958,8 +895,17 @@ class NekoDraw(MaiBotPlugin):
         return task
 
     async def _run_task(self, task: DrawTask) -> None:
+        try:
+            outcome = await self._execute_task(task)
+            if task.life_policy is None and self._current(task.generation):
+                await self._notify_completion(task, outcome)
+        finally:
+            self._runners.pop(task.task_id, None)
+
+    async def _execute_task(self, task: DrawTask) -> str:
+        """Settle drawing and delivery before attempting the independent wake."""
         sending = False
-        generation = getattr(task, 'generation', self._generation_id())
+        generation = task.generation
         try:
             if not hasattr(self, '_generation_slots'):
                 self._generation_slots = asyncio.Semaphore(MAX_GENERATING)
@@ -998,25 +944,56 @@ class NekoDraw(MaiBotPlugin):
                 self._generation_slots.release()
             task.touch("succeeded", provider=provider, error="")
             self.ctx.logger.info("任务 %s 已用 %s 发送", task.task_id, provider)
+            return "图片已发送。"
         except asyncio.CancelledError:
             uncertain = sending or task.status in {"running", "retrying"}
             task.touch("unknown" if uncertain else "failed", error="任务已取消；已发起的外部执行或发送结果未知，不自动重试或补发" if uncertain else "插件已卸载，任务取消")
             raise
         except AdmissionExpired:
             task.touch('failed', error='预处理或排队已过期，未提交供应商，请按需重新请求')
+            return "准备或排队超时，未提交供应商。"
         except GenerationUncertain as exc:
             task.touch("unknown", error=self._redact(str(exc)))
+            return "出图结果未确认。"
         except PromptRejected as exc:
             message = self._policy_feedback(task.prompt, str(exc))
             task.touch("failed", error=message)
             self.ctx.logger.info("任务 %s 被接口以 400 拒绝：%s", task.task_id, message[:300])
+            return "生图失败，接口拒绝了本次请求（HTTP 400）。"
         except Exception as exc:
             message = self._redact(str(exc))
-            task.touch("unknown" if sending else "failed", error=("图片发送结果未知，不自动补发。" + message) if sending else message)
             self.ctx.logger.error("任务 %s 失败：%s", task.task_id, message[:500])
+            if sending:
+                task.touch("unknown", error="图片发送结果未知，不自动补发。" + message)
+                return "图已生成，发送结果未确认。"
+            task.touch("failed", error=message)
+            if isinstance(exc, GenerationNotSubmitted):
+                return "生图失败，生图接口未执行本次请求。"
+            return "生图任务执行失败，未取得图片。"
         finally:
             task.images = []
-            self._runners.pop(task.task_id, None)
+
+    async def _notify_completion(self, task: DrawTask, outcome: str) -> None:
+        if task.completion_attempted:
+            return
+        # Once the Host call has started, timeout or cancellation cannot prove
+        # the wake was not queued. Never try a second time for this task.
+        task.completion_attempted = True
+        try:
+            async with asyncio.timeout(5):
+                result = await self.ctx.maisaka.proactive.trigger(
+                    stream_id=task.stream_id,
+                    intent=task.completion_intent(outcome),
+                    reason="Neko Draw 后台任务结束",
+                    metadata={"draw_task_id": task.task_id, "draw_status": task.status},
+                )
+        except Exception as exc:
+            self.ctx.logger.warning("任务 %s 唤醒回执未知：%s", task.task_id, type(exc).__name__)
+            return
+        if isinstance(result, dict) and result.get("success") is True and result.get("queued") is True:
+            self.ctx.logger.info("任务 %s 终态 %s 已入队唤醒", task.task_id, task.status)
+        else:
+            self.ctx.logger.warning("任务 %s 唤醒未确认入队", task.task_id)
 
     @HookHandler(
         "maisaka.planner.before_request",
@@ -1120,36 +1097,8 @@ class NekoDraw(MaiBotPlugin):
         Always remove our old system hint, even if no new hint is warranted.
         A consumed hint means prepared for RPC, not delivered/read by the model.
         """
-        stream_id = self._stream_id(kwargs)
         marker = "[neko.draw 当前任务状态]"
-        if not stream_id:
-            changed = False
-            for key, role_key, role_value, read in (
-                ('items', 'item_type', 'SystemMessageItem', self._item_text),
-                ('messages', 'role', 'system', self._message_text),
-            ):
-                values = kwargs.get(key)
-                if isinstance(values, list):
-                    fresh = [value for value in values if not (isinstance(value, dict)
-                             and value.get(role_key) == role_value and read(value).startswith(marker))]
-                    changed |= len(fresh) != len(values)
-                    kwargs[key] = fresh
-            if not any(isinstance(kwargs.get(key), list) for key in ('items', 'messages')):
-                return changed
-            for scope in planner_scopes('', kwargs.get('tool_definitions')):
-                scoped = {'session_id': scope, 'items': []}
-                if not self._inject_task_status(scoped):
-                    continue
-                for item in scoped['items']:
-                    notice = marker + '\n目标 session_id=' + json.dumps(scope) + '\n' + self._item_text(item)[len(marker):]
-                    if isinstance(kwargs.get('items'), list):
-                        kwargs['items'].append(self._system_item(notice))
-                    if isinstance(kwargs.get('messages'), list):
-                        kwargs['messages'].append({'role': 'system', 'content': notice})
-                    changed = True
-            return changed
-        items = kwargs.get("items")
-        messages = kwargs.get("messages")
+        payloads: Dict[str, List[Any]] = {}
         changed = False
         for key, role_key, role_value, read in (
             ('items', 'item_type', 'SystemMessageItem', self._item_text),
@@ -1157,53 +1106,33 @@ class NekoDraw(MaiBotPlugin):
         ):
             values = kwargs.get(key)
             if isinstance(values, list):
-                fresh = [value for value in values if not (isinstance(value, dict)
-                         and value.get(role_key) == role_value and read(value).startswith(marker))]
-                if len(fresh) != len(values):
-                    kwargs[key] = fresh
-                    changed = True
-        items, messages = kwargs.get('items'), kwargs.get('messages')
-        if not stream_id or not self.config.plugin.enabled:
+                payloads[key] = [
+                    value for value in values if not (
+                        isinstance(value, dict) and value.get(role_key) == role_value and read(value).startswith(marker)
+                    )
+                ]
+                changed |= len(payloads[key]) != len(values)
+        kwargs.update(payloads)
+        if not payloads or not self.config.plugin.enabled:
             return changed
-        task_id = self._latest_by_stream.get(stream_id, "")
-        task = self._tasks.get(task_id)
-        if task is None:
-            return changed
-        else:
-            terminal = task.status in {'succeeded', 'failed', 'unknown'}
-            if terminal and (task.terminal_hint_used or task.terminal_at is None
-                             or time.monotonic() >= task.terminal_at + 900):
-                return changed
-            if task.status not in {'queued', 'running', 'retrying', 'succeeded', 'failed', 'unknown'}:
-                return changed
-            states = {"queued": "已提交，尚未开始", "running": "正在执行", "retrying": "正在重试",
-                       "succeeded": "已完成，图片发送接口已确认发送", "failed": "已失败或取消，不在排队，也不会继续执行",
-                       "unknown": "外部执行或图片发送结果未知，不自动重试、换工具重画或补发；不要声称成功或确定失败"}
-            state = f"任务 {task.task_id}：{states.get(task.status, '状态未知')}。"
-            if task.status == "succeeded":
-                state += " 不要再说还在画或等待出图；无需重复发送或仅为宣告完成而刷屏。"
-            if task.status == 'failed':
-                state += " 错误摘录可按需查询 neko_draw_status（长说明会标记截断，并非完整接口原文）；不要仅因这条状态重复道歉或重新生成。"
-            if task.aspect_ratio:
-                state += f" 画幅请求{task.aspect_ratio}；" + (task.aspect_ratio_feedback or "按后端映射，chat仅构图建议，不保证尺寸") + "。"
-        notice = marker + "\n" + state + "\n这是本聊天在本次规划请求前核实的状态，优先于旧的排队/提交回执；不构成新的生图请求。"
-        inserted = False
-        if isinstance(items, list):
-            fresh = [item for item in items if not (
-                isinstance(item, dict) and item.get("item_type") == "SystemMessageItem" and self._item_text(item).startswith(marker))]
-            fresh.append(self._system_item(notice))
-            kwargs["items"] = fresh
+
+        stream_id = self._stream_id(kwargs)
+        for scope in planner_scopes(stream_id, kwargs.get('tool_definitions')):
+            task = self._latest_task(scope)
+            if task is None:
+                continue
+            state = task.planner_hint()
+            if state is None:
+                continue
+            scope_label = '' if stream_id else '目标 session_id=' + json.dumps(scope) + '\n'
+            notice = f'{marker}\n{scope_label}{state}'
+            if 'items' in payloads:
+                payloads['items'].append(self._system_item(notice))
+            if 'messages' in payloads:
+                payloads['messages'].append({'role': 'system', 'content': notice})
+            if task.is_terminal:
+                task.terminal_hint_used = True
             changed = True
-            inserted = True
-        if isinstance(messages, list):
-            fresh = [message for message in messages if not (
-                isinstance(message, dict) and message.get("role") == "system" and self._message_text(message).startswith(marker))]
-            fresh.append({"role": "system", "content": notice})
-            kwargs["messages"] = fresh
-            changed = True
-            inserted = True
-        if inserted and terminal:
-            task.terminal_hint_used = True
         return changed
 
     @staticmethod
@@ -1400,7 +1329,7 @@ class NekoDraw(MaiBotPlugin):
         task.display_prompt = prompt.strip()
         return {
             "success": True,
-            "content": ("已附角色参考图，按图生图提交。" if images else "") + "提交成功，不代表已经生成成功。完成后直接发图；以下仅为提交时快照，后续以插件实时状态或 neko_draw_status 为准。\n" + task.summary(),
+            "content": ("已附角色参考图。" if images else "") + SUBMITTED_FEEDBACK + task.summary(),
         }
 
     @Tool(
@@ -1484,7 +1413,7 @@ class NekoDraw(MaiBotPlugin):
                                 aspect_ratio_automatic=aspect_ratio is None)
         task.display_prompt = prompt.strip()
         notice = f"已读取 {source_count} 张聊天源图（平台或上下文预览可能压缩，不保证原始文件）" + ("，并在最后附1张角色外貌参考" if use_self_reference else "")
-        return {"success": True, "content": notice + "并提交图生图，不代表已经生成成功。完成后直接发图；以下仅为提交时快照，后续以插件实时状态或 neko_draw_status 为准。\n" + task.summary()}
+        return {"success": True, "content": notice + "。" + SUBMITTED_FEEDBACK + task.summary()}
 
     @Tool(
         "neko_draw_status",
