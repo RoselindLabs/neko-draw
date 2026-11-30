@@ -235,10 +235,13 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
         task = self.mod.DrawTask('87654321', self.task.stream_id, 'another prompt', 'user')
         self.bot._remember_task(task)
         self.bot._generate = AsyncMock(return_value=(b'image', 'fake'))
-        self.bot._send = AsyncMock(side_effect=RuntimeError('delivery failed'))
+        send_error = 'delivery failed: '.ljust(500, 'x')
+        self.bot._send = AsyncMock(side_effect=RuntimeError(send_error))
         await self.bot._run_task(task)
         self.assertEqual(task.status, 'unknown')
-        self.assertIn('不自动补发', task.summary())
+        self.assertIn('不自动重试或补发', task.summary())
+        self.assertIn('delivery failed', task.error)
+        self.assertLessEqual(len(task.error), 500)
         self._assert_terminal_wake(task, '图已生成，发送结果未确认')
 
     async def test_internal_reference_instructions_not_used_for_history_or_summary(self):
@@ -307,46 +310,79 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('chat-a', self.bot._latest_by_stream)
 
     def test_error_evidence_is_preserved_without_inventing_cause(self):
-        for raw in ('HTTP 400：{"error":{"message":"openai_error"}}', 'HTTP 400：broken JSON',
-                    'HTTP 400：{"error":{"code":"openai_error"}}'):
-            text = self.bot._policy_feedback('prompt', raw)
-            self.assertIn('原因不明', text)
-            self.assertIn('不凭400推断内容审核或源图原因', text)
-            self.assertNotIn('有时是提示词被拦截', text)
-            self.assertNotIn('修改提示词后重新生成', text)
-            self.assertNotIn('只试一次', text)
+        for raw, evidence in (
+            ('HTTP 400：{"error":{"message":"openai_error"}}', 'openai_error'),
+            ('HTTP 400：{"error":{"code":"openai_error"}}', 'openai_error'),
+            ('HTTP 400：broken JSON', None),
+        ):
+            with self.subTest(raw=raw):
+                text = self.bot._policy_feedback('prompt', raw)
+                self.assertTrue(text.startswith('HTTP 400：'))
+                self.assertIn('原因不明', text)
+                if evidence is not None:
+                    self.assertIn(evidence, text)
+                self.assertNotIn('有时是提示词被拦截', text)
+                self.assertNotIn('修改提示词后重新生成', text)
+                self.assertNotIn('只试一次', text)
         specific = self.bot._policy_feedback('', 'HTTP 400：{"error":{"message":"Invalid size: 999x999"}}')
+        self.assertTrue(specific.startswith('HTTP 400：'))
         self.assertIn('Invalid size: 999x999', specific)
-        self.assertNotIn('具体原因未知', specific)
+        self.assertNotIn('原因不明', specific)
 
     async def test_http_400_dimensions_survive_status_and_long_json_stays_bounded(self):
-        from test_tool_context import tool_context
+        from test_tool_context import command_context, tool_context
 
-        self.bot.config.openai.api_key = 'synthetic-secret'
-        detail = ('Image dimensions rejected by configured route. Allowed dimensions are '
-                  '1024x1024, 1536x1024, or 1024x1536.')
-        for index, suffix in enumerate(('', ' synthetic-secret ' + '\n"\\' * 400)):
-            raw = json.dumps({'error': {'message': detail + suffix}}).encode()
-            bounded = self.bot._error_text(raw)
-            self.assertLessEqual(len(bounded), 500)
-            json.loads(bounded)  # Long escaped diagnostics must stay parseable.
-            task = self.mod.DrawTask(f'{index:08x}', 'chat-a', 'test prompt', 'user')
-            self.bot._remember_task(task)
-            self.wake.reset_mock()
-            self.bot._generate = AsyncMock(side_effect=self.mod.PromptRejected('HTTP 400：' + bounded))
-            self.bot._send = AsyncMock()
-            await self.bot._run_task(task)
-            result = await self.bot.draw_status(_host_context=tool_context('chat-a'))
-            text = result['content']
-            self.assertIn(detail, text)
-            self.assertNotIn('synthetic-secret', text)
-            reason = text.split('原因：', 1)[1]
-            self.assertLessEqual(len(reason), 180)
-            self.assertEqual('[已截断]' in text, bool(suffix))
-            self.assertEqual(task.status, 'failed')
-            self.bot._send.assert_not_awaited()
-            self._assert_terminal_wake(task, 'HTTP 400')
-            self.assertNotIn(detail, self.wake.await_args.kwargs['intent'])
+        secret = 'synthetic-secret'
+        self.bot.config.openai.api_key = secret
+        self.bot.config.command.allowed_user_ids = ['123']
+        detail_start = 'Image dimensions rejected by configured route.'
+        dimensions = 'Allowed dimensions are 1024x1024, 1536x1024, or 1024x1536.'
+        # The actionable sizes are beyond the old 300-character cutoff.
+        detail = f'{detail_start} ' + 'x' * 300 + f' Trace: {secret}. {dimensions}'
+        redacted_detail = detail.replace(secret, '***')
+        for index, suffix in enumerate(('', '\n"\\' * 400)):
+            with self.subTest(oversize=bool(suffix)):
+                cut_count = 1 if suffix else 0
+                raw = json.dumps({'error': {'message': detail + suffix}}).encode()
+                bounded = self.bot._error_text(raw)
+                self.assertLessEqual(len(bounded), 500)
+                bounded_detail = json.loads(bounded)['error']['message']
+                self.assertIn(redacted_detail, bounded_detail)
+                self.assertNotIn(secret, bounded)
+                self.assertEqual(bounded_detail.count('[已截断]'), cut_count)
+
+                task = self.mod.DrawTask(f'{index:08x}', 'chat-a', 'test prompt', 'user')
+                self.bot._remember_task(task)
+                self.wake.reset_mock()
+                self.bot._generate = AsyncMock(side_effect=self.mod.PromptRejected('HTTP 400：' + bounded))
+                self.bot._send = AsyncMock()
+                await self.bot._run_task(task)
+                self.assertEqual(task.status, 'failed')
+                self.assertLessEqual(len(task.error), 500)
+                self.assertIn(bounded_detail, task.error)
+
+                result = await self.bot.draw_status(_host_context=tool_context('chat-a'))
+                self.assertTrue(result['success'])
+                text = result['content']
+                self.assertIn(task.error, text)
+                self.assertNotIn(secret, text)
+                self.assertEqual(text.count('[已截断]'), cut_count)
+                command = await self.bot.cmd_draw(
+                    **command_context('chat-a'), matched_groups={'payload': '状态'},
+                )
+                self.assertEqual(command, (True, text, True))
+                self.bot._generate.assert_awaited_once_with(task.prompt, task)
+                self.bot._send.assert_not_awaited()
+
+                self._assert_terminal_wake(task, 'HTTP 400')
+                planner = await self.bot.configure_planner(session_id='chat-a', items=[])
+                self.assertIn('已失败或取消', str(planner))
+                summary = task.summary()
+                self.assertNotIn('HTTP 400：', summary)
+                for automatic in (summary, str(self.wake.await_args.kwargs), str(planner)):
+                    self.assertNotIn(detail_start, automatic)
+                    self.assertNotIn(dimensions, automatic)
+                    self.assertNotIn(secret, automatic)
 
     async def test_admission_busy_explains_existing_task_or_global_capacity(self):
         from test_tool_context import tool_context
@@ -373,7 +409,7 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.bot._reserve(f'other-{n}'))
         result = await self.bot.draw(prompt='cat', _host_context=tool_context('chat-a'))
         self.assertIn('全局任务容量已满，本次未提交', result['content'])
-        self.assertIn('稍后按需重新请求', result['content'])
+        self.assertIn('请稍后再试', result['content'])
         self.assertNotIn(self.task.task_id, result['content'])
         self.assertEqual(len(self.bot._reservations), self.mod.MAX_ADMITTED)
         self.bot._start_task.assert_not_called()

@@ -5,6 +5,7 @@ import time
 
 
 DrawStatus = Literal["queued", "running", "retrying", "succeeded", "failed", "unknown"]
+ERROR_DETAIL_LIMIT = 500
 _ACTIVE_STATUSES = {"queued", "running", "retrying"}
 _TERMINAL_STATUSES = {"succeeded", "failed", "unknown"}
 _STATUS_LABELS = {
@@ -16,15 +17,12 @@ _STATUS_LABELS = {
     "unknown": "结果未知（不自动重试或补发）",
 }
 _PLANNER_STATUS = {
-    "queued": "已提交，尚未开始。",
-    "running": "正在执行。",
+    "queued": "已排队，尚未开始。",
+    "running": "正在出图。",
     "retrying": "正在重试。",
-    "succeeded": "已完成，图片发送接口已确认发送。不要再说还在画或等待出图；无需重复发送或仅为宣告完成而刷屏。",
-    "failed": (
-        "已失败或取消，不在排队，也不会继续执行。"
-        "错误摘录可按需查询 neko_draw_status（长说明会标记截断，并非完整接口原文）；不要仅因这条状态重复道歉或重新生成。"
-    ),
-    "unknown": "外部执行或图片发送结果未知，不自动重试、换工具重画或补发；不要声称成功或确定失败。",
+    "succeeded": "已完成，图片已确认发送。无需再发图或专门提醒。",
+    "failed": "已失败或取消。需要原因时用 neko_draw_status；不要自动重画。",
+    "unknown": "结果未知。不要声称成功或确定失败，也不要重画或补发。",
 }
 
 
@@ -90,21 +88,24 @@ class DrawTask:
         if provider is not None:
             self.provider = provider
         if error is not None:
-            self.error = error
+            self.error = error_excerpt(error, ERROR_DETAIL_LIMIT)
 
-    def summary(self) -> str:
+    def summary(self, *, include_error: bool = False) -> str:
+        status = f"状态：{_STATUS_LABELS[self.status]}"
+        if self.attempt:
+            status += f"（第 {self.attempt}/{self.max_attempts} 次）"
         lines = [
             f"任务 {self.task_id}",
-            f"状态：{_STATUS_LABELS[self.status]}（第 {max(self.attempt, 1)}/{self.max_attempts} 次）",
+            status,
             f"提示词：{self.display_prompt[:80]}",
         ]
         if self.provider:
             lines.append(f"接口：{self.provider}")
         if self.aspect_ratio:
-            lines.append(f"画幅请求：{self.aspect_ratio}（{self.aspect_ratio_origin}）；" +
-                         (self.aspect_ratio_feedback or "按后端能力映射，chat仅构图建议，不保证尺寸"))
-        if self.error:
-            lines.append(f"原因：{error_excerpt(self.error, 180)}")
+            lines.append(f"请求画幅：{self.aspect_ratio}（{self.aspect_ratio_origin}）；" +
+                         (self.aspect_ratio_feedback or "按接口能力处理，不保证输出尺寸"))
+        if include_error and self.error:
+            lines.append(f"原因：{self.error}")
         return "\n".join(lines)
 
     def planner_hint(self) -> Optional[str]:
@@ -114,19 +115,16 @@ class DrawTask:
             return None
         state = f"任务 {self.task_id}：{_PLANNER_STATUS[self.status]}"
         if self.aspect_ratio:
-            state += f" 画幅请求{self.aspect_ratio}；" + (
-                self.aspect_ratio_feedback or "按后端映射，chat仅构图建议，不保证尺寸"
+            state += f" 请求画幅 {self.aspect_ratio}；" + (
+                self.aspect_ratio_feedback or "按接口能力处理，不保证输出尺寸"
             ) + "。"
-        return state + "\n这是本聊天在本次规划请求前核实的状态，优先于旧的排队/提交回执；不构成新的生图请求。"
+        return state + "\n以此状态为准；不要把旧回执当作新请求。"
 
     def completion_intent(self, outcome: str) -> str:
         if self.status == "succeeded":
-            follow_up = "原会话已有图片，没有需要补充的内容时可以安静收尾。"
+            follow_up = "原聊天已有图片，可以不另回复。"
         elif self.status == "unknown":
-            follow_up = "如果对方还在等结果，只在原会话说明哪个环节没有确认。"
+            follow_up = "如果对方还在等，只在原聊天说明哪一步没确认。"
         else:
-            follow_up = "如果对方还在等结果，可在原会话简短说明。"
-        return (
-            f"绘图任务 {self.task_id} 已结束：{outcome}{follow_up}"
-            "这是本次绘图的结果反馈，无需再查状态，不要据此重画或补发。"
-        )
+            follow_up = "如果对方还在等，可在原聊天简单说明。"
+        return f"绘图任务 {self.task_id}：{outcome}{follow_up}无需查进度；不要据此重画或补发。"

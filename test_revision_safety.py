@@ -44,7 +44,7 @@ class ReviewSafety(unittest.IsolatedAsyncioTestCase):
                         self.assertNotIn(secret, self.bot._api_error_detail(raw))
                         direct = self.bot._policy_feedback('prompt', 'HTTP 400：' + raw)
                         self.assertNotIn(secret, direct)
-                        self.assertNotIn(secret[:10], direct)  # redact before 300-char detail cut
+                        self.assertNotIn(secret[:10], direct)
                         self.post(fixtures.Response(raw.encode(), status))
                         with self.assertRaises((mod.PromptRejected, mod.GenerationNotSubmitted)) as caught:
                             await self.bot._post_json('synthetic', {}, {}, '')

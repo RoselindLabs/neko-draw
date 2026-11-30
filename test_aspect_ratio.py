@@ -314,7 +314,7 @@ class AspectRatioTests(unittest.IsolatedAsyncioTestCase):
             for name, ratio in (('neko_draw', '16:9'), ('neko_edit_image', '16:9'), ('neko_edit_image', 'source')):
                 _, task = await self.invoke(name, aspect_ratio=ratio, **({'source_message_id': 'm'} if name == 'neko_edit_image' else {}))
                 self.assertEqual(task.status, 'failed')
-                self.assertIn('显式aspect_ratio/source未提交', task.error)
+                self.assertIn('指定比例未提交', task.error)
         self.assertFalse(self.posts)
 
     async def test_unknown_auto_cold_and_cached_have_same_capability_policy(self):
@@ -376,7 +376,7 @@ class AspectRatioTests(unittest.IsolatedAsyncioTestCase):
         _, task = await self.invoke('neko_edit_image', source_message_id='m', aspect_ratio='source')
         self.assertEqual(task.status, 'failed')
         self.assertEqual(len(self.posts), before + 1)  # Only the known route's explicit 404.
-        self.assertIn('显式aspect_ratio/source未提交', task.error)
+        self.assertIn('指定比例未提交', task.error)
 
     async def test_unknown_route_planner_hints_do_not_induce_rejected_arguments(self):
         for provider in ('openai', 'gemini'):
