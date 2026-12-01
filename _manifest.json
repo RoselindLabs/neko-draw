@@ -1,7 +1,7 @@
 {
   "manifest_version": 2,
   "id": "neko.draw",
-  "version": "1.5.2",
+  "version": "1.5.3",
   "name": "Neko 生图",
   "description": "支持 OpenAI 兼容接口和 Gemini，画图或改图结束后通知原聊天。",
   "author": { "name": "NekoLaska", "url": "https://github.com/znzsofficial" },

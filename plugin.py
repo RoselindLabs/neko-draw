@@ -240,6 +240,11 @@ class OpenAIConfig(PluginConfigBase):
         default="auto",
         description="auto=官方生图接口明确未执行时才改试聊天补全；成功响应后取图失败不改试",
     )
+    edit_response_format: Literal["auto", "b64_json"] = Field(
+        default="auto",
+        description="改图默认沿用网关返回格式；网关支持时可选 b64_json，让响应直接带图片数据。",
+        json_schema_extra={"label": "改图结果格式"},
+    )
     proxy: str = Field(default="", description="HTTP 代理。国内中转留空")
 
 
@@ -452,7 +457,7 @@ class NekoDraw(MaiBotPlugin):
                                                 blocked_ips=local_addresses())
         return await image_work(validate_image, body)
 
-    async def _bytes_from_reference(self, value: str, proxy: str) -> Optional[bytes]:
+    async def _bytes_from_reference(self, value: str, proxy: str, *, image_data: bool = False) -> Optional[bytes]:
         text = value.strip()
         if not text:
             return None
@@ -464,7 +469,7 @@ class NekoDraw(MaiBotPlugin):
         if text.startswith("http://") or text.startswith("https://"):
             return await self._download(text, proxy)
         compact = re.sub(r"\s+", "", text)
-        if (len(compact) > 200 or compact.startswith(('R0lGODdh', 'R0lGODlh'))) and re.fullmatch(r"[A-Za-z0-9+/=]+", compact):
+        if (image_data or len(compact) > 200 or compact.startswith(('R0lGODdh', 'R0lGODlh'))) and re.fullmatch(r"[A-Za-z0-9+/=]+", compact):
             try:
                 decoded = await image_work(decode_image, compact)
             except Exception:
@@ -481,10 +486,11 @@ class NekoDraw(MaiBotPlugin):
             for item in data:
                 if not isinstance(item, dict):
                     continue
-                raw = item.get("b64_json") or item.get("url")
+                encoded = item.get("b64_json")
+                raw = encoded or item.get("url")
                 if isinstance(raw, str) and raw:
                     has_image_reference = True
-                    parsed = await self._bytes_from_reference(raw, proxy)
+                    parsed = await self._bytes_from_reference(raw, proxy, image_data=bool(encoded))
                     if parsed:
                         return [parsed]
 
@@ -543,6 +549,8 @@ class NekoDraw(MaiBotPlugin):
             form.add_field("n", "1")
             if cfg.size.strip():
                 form.add_field("size", cfg.size.strip())
+            if cfg.edit_response_format == "b64_json":
+                form.add_field("response_format", cfg.edit_response_format)
             for i, image in enumerate(images):
                 mime = mime_type(image)
                 form.add_field("image[]", image, filename=f"source-{i}.{mime.split('/')[-1]}", content_type=mime)

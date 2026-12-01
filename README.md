@@ -1,5 +1,9 @@
 # Neko 生图
 
+## 1.5.3：兼容网关的改图可直接返回图片
+
+使用支持 `response_format` 的兼容网关（例如支持该字段的 [New API 改图接口](https://docs2.newapi.pro/en/docs/api/ai-model/images/openai/post-v1-images-edits)）时，可将 `[openai].edit_response_format` 设为 `"b64_json"`，让 `/v1/images/edits` 直接返回图片数据。网关回传有效 Base64 时，Draw 优先读取它，省去结果链接下载。默认 `"auto"` 沿用原请求，适用于官方 GPT Image；选项只作用于 Images 改图，网关仍返回链接时按原流程取图。
+
 ## 1.5.2：任务只报结果，麦麦决定下一步
 
 回执、观察提示和结束唤醒只报告这次任务的状态。麦麦可以结合聊天和 `neko_draw_status` 的详情决定怎么处理；结束唤醒不附上游错误正文。状态查询分别报告成功响应无可提取的图片、结果图下载失败、图片读取或校验失败。失败发生在出图阶段还是发送阶段也分别记录。已有任务准入、超时、后台重试和发送规则沿用原设置。

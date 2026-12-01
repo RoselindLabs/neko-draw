@@ -142,8 +142,34 @@ class AspectRatioTests(unittest.IsolatedAsyncioTestCase):
             await form().write(writer)
             wire = b''.join(call.args[0] for call in writer.write.await_args_list)
             self.assertIn(b'name="size"\r\n\r\n' + size.encode(), wire)
+            self.assertNotIn(b'name="response_format"', wire)
             self.assertIn(self.sources[0], wire)
         self.assertEqual(self.bot.config.openai.size, '1024x1024')
+
+    async def test_image_edit_can_request_and_use_inline_result_instead_of_url(self):
+        self.bot.config.openai.edit_response_format = 'b64_json'
+        self.bot._download = AsyncMock(side_effect=AssertionError('inline image should not download'))
+        encoded = base64.b64encode(image_bytes((1, 1))).decode()
+        self.response_override = Response(json.dumps({'data': [{
+            'b64_json': encoded, 'url': 'https://synthetic.invalid/result',
+        }]}).encode())
+
+        result, task = await self.invoke('neko_edit_image', source_message_id='m', aspect_ratio='source')
+        self.assertTrue(result['success'])
+        self.assertEqual(task.status, 'succeeded')
+        self.assertEqual(len(self.posts), 1)
+        self.assertTrue(self.posts[0][0].endswith('/images/edits'))
+        writer = types.SimpleNamespace(write=AsyncMock())
+        await self.posts[0][1]['data']().write(writer)
+        wire = b''.join(call.args[0] for call in writer.write.await_args_list)
+        self.assertIn(b'name="response_format"\r\n\r\nb64_json', wire)
+        self.assertIn('send.image', [call['capability'] for call in self.rpc_calls])
+        self.bot._download.assert_not_awaited()
+
+        self.response_override = None
+        _, task = await self.invoke()
+        self.assertEqual(task.status, 'succeeded')
+        self.assertNotIn('response_format', self.posts[-1][1]['json'])
 
     async def test_legacy_gpt_images_approximation_is_exposed(self):
         for model in ('gpt-image-1', 'gpt-image-1-mini', 'gpt-image-1.5'):
