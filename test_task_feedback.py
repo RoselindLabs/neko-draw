@@ -31,6 +31,7 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
         self.wake.assert_awaited_once()
         payload = self.wake.await_args.kwargs
         self.assertIn(outcome, payload['intent'])
+        self.assertEqual(payload['intent'], f'绘图任务 {task.task_id}：{task.outcome}')
         self.assertTrue(payload['reason'])
         self.wake.assert_called_once_with(
             stream_id=task.stream_id,
@@ -112,7 +113,7 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
         self.bot._send = AsyncMock(return_value=None)
         self.wake.side_effect = TimeoutError('wake RPC timed out')
         await self.bot._run_task(self.task)
-        await self.bot._notify_completion(self.task, '图片已发送。')
+        await self.bot._notify_completion(self.task)
         self.assertEqual(self.task.status, 'succeeded')
         self.assertEqual(self.task.error, '')
         self.bot._generate.assert_awaited_once()
@@ -228,7 +229,7 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.task.images, [])
         self.bot._send.assert_not_awaited()
         response = await self.bot.configure_planner(session_id='chat-a', items=[])
-        self.assertIn('不要声称成功或确定失败', str(response))
+        self.assertIn(f'任务 {self.task.task_id}：出图结果未确认。', str(response))
         self._assert_terminal_wake(self.task, '出图结果未确认')
 
         self.wake.reset_mock()
@@ -239,7 +240,9 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
         self.bot._send = AsyncMock(side_effect=RuntimeError(send_error))
         await self.bot._run_task(task)
         self.assertEqual(task.status, 'unknown')
-        self.assertIn('不自动重试或补发', task.summary())
+        self.assertIn('状态：结果未确认', task.summary())
+        response = await self.bot.configure_planner(session_id='chat-a', items=[])
+        self.assertIn(f'任务 {task.task_id}：图已生成，发送结果未确认。', str(response))
         self.assertIn('delivery failed', task.error)
         self.assertLessEqual(len(task.error), 500)
         self._assert_terminal_wake(task, '图已生成，发送结果未确认')
@@ -269,7 +272,7 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
         result = await self.bot.configure_planner(session_id='chat-a', messages=[
             {'role':'tool', 'content':'neko_edit_image 提交成功；状态：排队'}])
         self.assertIsNone(result)
-        self.assertIn('不能据历史提交回执', self.bot._status_text('chat-a'))
+        self.assertEqual(self.bot._status_text('chat-a'), '本聊天没有可查的绘图任务。')
 
     async def test_expiry_dual_payload_and_new_task(self):
         self.task.touch('failed', error='private details')
@@ -376,7 +379,7 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
 
                 self._assert_terminal_wake(task, 'HTTP 400')
                 planner = await self.bot.configure_planner(session_id='chat-a', items=[])
-                self.assertIn('已失败或取消', str(planner))
+                self.assertIn('生图接口拒绝了请求（HTTP 400）。', str(planner))
                 summary = task.summary()
                 self.assertNotIn('HTTP 400：', summary)
                 for automatic in (summary, str(self.wake.await_args.kwargs), str(planner)):
@@ -396,8 +399,7 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
                 self.assertFalse(result['success'])
                 self.assertIn(self.task.task_id, result['content'])
                 self.assertIn(self.task.summary(), result['content'])
-                self.assertIn('不要重复提交', result['content'])
-                self.assertIn('neko_draw_status', result['content'])
+                self.assertEqual(result['content'], '本聊天已有绘图任务，本次未提交。\n' + self.task.summary())
                 self.assertNotIn('全局', result['content'])
         self.task.touch('failed')
         self.assertTrue(self.bot._reserve('chat-a'))
@@ -409,7 +411,6 @@ class TaskFeedback(unittest.IsolatedAsyncioTestCase):
             self.assertTrue(self.bot._reserve(f'other-{n}'))
         result = await self.bot.draw(prompt='cat', _host_context=tool_context('chat-a'))
         self.assertIn('全局任务容量已满，本次未提交', result['content'])
-        self.assertIn('请稍后再试', result['content'])
         self.assertNotIn(self.task.task_id, result['content'])
         self.assertEqual(len(self.bot._reservations), self.mod.MAX_ADMITTED)
         self.bot._start_task.assert_not_called()

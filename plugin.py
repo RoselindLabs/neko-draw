@@ -23,7 +23,7 @@ from maibot_sdk import API, Command, Field, HookHandler, MaiBotPlugin, PluginCon
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 from .draw_task import ERROR_DETAIL_LIMIT, DrawTask, error_excerpt
 from .source_images import ImageCache, extract, mime_type, resolve_edit_images
-from .public_http import PublicClient, download_public, local_addresses
+from .public_http import PublicClient, PublicFetchError, download_public, local_addresses
 from .result_images import MAX_IMAGE_BYTES, decode_image, read_response, validate_image
 from .life_authorization import authenticate as authenticate_life, consume as consume_life
 from .life_authorization import target_allowed as life_target_allowed, target_policy as life_target_policy
@@ -147,7 +147,8 @@ def chat_ratio_prompt(prompt: str, ratio: Optional[str]) -> str:
 DRAW_BRIEF = "按描述画一张新图，可画自画像。"
 EDIT_BRIEF = "按要求修改本聊天的图片或 GIF。"
 STATUS_BRIEF = "查看本聊天最近一次画图或改图的进度和失败详情。"
-SUBMITTED_FEEDBACK = "已提交。画好会发图，结束后会反馈。下方是提交时的状态。\n"
+SUBMITTED_FEEDBACK = "绘图任务已提交。生成后由插件发送图片；下方是提交时的状态。\n"
+ACTIVE_TASK_FEEDBACK = "本聊天已有绘图任务，本次未提交。\n"
 CHAT_RATIO_LIMIT = "chat 模式只把比例当作构图建议，不保证输出尺寸。"
 DRAW_RATIO_HINT = "接口支持时优先用指定比例，未指定时按画面选择；支持情况未知时省略。" + CHAT_RATIO_LIMIT
 EDIT_RATIO_HINT = "接口支持时优先用指定比例，省略或填 source 时匹配首张源图；支持情况未知时省略。" + CHAT_RATIO_LIMIT
@@ -163,9 +164,8 @@ def planner_ratio_hints(config) -> tuple[str, str]:
         if fallback in {"openai", "gemini"}:
             provider = fallback
     if ratio_capability(config, provider) == "unknown":
-        unavailable = ("当前接口支持的画幅未知，不要主动添加aspect_ratio。指定比例会被拒绝；"
-                       "省略沿用配置，先向有画幅要求的用户说明无法保证。")
-        return unavailable, unavailable + "也不要填 source；改图不会匹配源图比例。"
+        unavailable = "当前接口未登记画幅支持；省略时沿用配置，显式比例在提交前被拒绝。"
+        return unavailable, unavailable + "该接口也不支持 source，省略时不会匹配源图比例。"
     return ("用户指定优先；未指定时按画面主动选择比例。省略沿用配置。" + CHAT_RATIO_LIMIT,
             "用户指定优先；省略或填 source 时选最接近首张源图的比例，角色参考不参与。" + CHAT_RATIO_LIMIT)
 
@@ -181,14 +181,14 @@ def admitted(method):
         if not self._reserve(stream):
             active = self._active_task(stream)
             if active is not None:
-                return {"success": False, "content": "本聊天已有绘图任务。请等待或用 neko_draw_status 查进度，不要重复提交。\n" + active.summary()}
+                return {"success": False, "content": ACTIVE_TASK_FEEDBACK + active.summary()}
             if stream in self._reservations:
-                return {"success": False, "content": "本聊天已有请求正在准备，请等待原回执。"}
-            return {"success": False, "content": "全局任务容量已满，本次未提交。请稍后再试。"}
+                return {"success": False, "content": "本聊天已有请求正在准备，本次未提交。"}
+            return {"success": False, "content": "全局任务容量已满，本次未提交。"}
         try:
             return await method(self, *args, **kwargs)
         except AdmissionExpired:
-            return {"success": False, "content": "准备或排队超时，未提交供应商。请按需重试。"}
+            return {"success": False, "content": "准备或排队超时，未提交供应商。"}
         finally:
             self._reservations.pop(stream, None)
     return wrapped
@@ -418,26 +418,33 @@ class NekoDraw(MaiBotPlugin):
         try:
             raw = await read_response(response)
         except Exception as exc:
-            raise GenerationUncertain("提交后响应读取失败；执行结果未知，不重新生成") from exc
+            raise GenerationUncertain(f"HTTP {response.status}：提交后响应读取失败，执行结果未确认。") from exc
         if response.status == 400:
             raise PromptRejected("HTTP 400：" + self._error_text(raw))
         if response.status in {401, 403, 404, 405, 415, 422, 429}:
             raise GenerationNotSubmitted(f"HTTP {response.status}：" + self._error_text(raw))
         if response.status != 200:
-            raise GenerationUncertain(f"HTTP {response.status}：供应商是否已执行未知，不自动重试或切换接口")
+            raise GenerationUncertain(f"HTTP {response.status}：供应商执行结果未确认。")
         try:
             data = json.loads(raw)
             if not isinstance(data, dict):
                 raise ValueError('not an object')
             return data
         except Exception as exc:
-            raise GenerationUncertain("HTTP 200 后响应 JSON 无效；不重新生成") from exc
+            raise GenerationUncertain("HTTP 200：响应 JSON 无效。") from exc
 
     async def _openai_result(self, body, proxy):
         try:
-            return (await self._images_from_openai_body(body, proxy))[0]
+            images = await self._images_from_openai_body(body, proxy)
+        except PublicFetchError as exc:
+            detail = str(exc)
+            status = f"（下载地址返回 {detail}）" if re.fullmatch(r"HTTP [1-5][0-9]{2}", detail) else ""
+            raise GenerationUncertain(f"HTTP 200：结果图片下载失败{status}。") from exc
         except Exception as exc:
-            raise GenerationUncertain("供应商已返回成功，图片读取/校验失败或无图片；不重新生成") from exc
+            raise GenerationUncertain("HTTP 200：返回的图片未能读取或通过校验。") from exc
+        if not images:
+            raise GenerationUncertain("HTTP 200：响应中没有可提取的图片。")
+        return images[0]
 
     async def _download(self, url: str, proxy: str) -> bytes:
         async with PublicClient(timeout=self.config.general.timeout, proxy=proxy.strip() or None) as client:
@@ -468,18 +475,18 @@ class NekoDraw(MaiBotPlugin):
 
     async def _images_from_openai_body(self, body: Dict[str, Any], proxy: str) -> List[bytes]:
         images: List[bytes] = []
+        has_image_reference = False
         data = body.get("data")
         if isinstance(data, list):
             for item in data:
                 if not isinstance(item, dict):
                     continue
                 raw = item.get("b64_json") or item.get("url")
-                if isinstance(raw, str):
+                if isinstance(raw, str) and raw:
+                    has_image_reference = True
                     parsed = await self._bytes_from_reference(raw, proxy)
                     if parsed:
                         return [parsed]
-        if images:
-            return images
 
         choices = body.get("choices")
         if isinstance(choices, list):
@@ -500,8 +507,8 @@ class NekoDraw(MaiBotPlugin):
                     images.extend(await self._images_from_content(blob, proxy))
                     if images:
                         return images[:1]
-        if not images:
-            raise RuntimeError("响应里没有图片")
+        if has_image_reference:
+            raise ValueError("图片字段未能解码或通过校验")
         return images
 
     async def _images_from_content(self, item: Any, proxy: str) -> List[bytes]:
@@ -594,7 +601,7 @@ class NekoDraw(MaiBotPlugin):
                 raise
             except (asyncio.TimeoutError, aiohttp.ClientError) as exc:
                 if not isinstance(exc, aiohttp.ClientConnectorError):
-                    raise GenerationUncertain("网络超时或连接中断，供应商执行结果未知；不自动重试或切换接口") from exc
+                    raise GenerationUncertain("网络超时或连接中断，供应商执行结果未确认。") from exc
                 last = exc
                 if attempt == attempts:
                     raise GenerationNotSubmitted("连接建立失败，未提交供应商") from exc
@@ -685,12 +692,14 @@ class NekoDraw(MaiBotPlugin):
             payload["generationConfig"]["imageConfig"] = {"aspectRatio": ratio}
         body = await self._post_json(url, payload, headers, cfg.proxy)
         try:
-            return await self._gemini_result(body)
+            image = await self._gemini_result(body)
         except Exception as exc:
-            raise GenerationUncertain("供应商已返回成功，Gemini 图片读取/校验失败或无图片；不重新生成") from exc
+            raise GenerationUncertain("HTTP 200：返回的图片未能读取或通过校验。") from exc
+        if image is None:
+            raise GenerationUncertain("HTTP 200：响应中没有可提取的图片。")
+        return image
 
-    async def _gemini_result(self, body):
-        images: List[bytes] = []
+    async def _gemini_result(self, body: Dict[str, Any]) -> Optional[bytes]:
         for candidate in body.get("candidates") or []:
             if not isinstance(candidate, dict):
                 continue
@@ -702,9 +711,7 @@ class NekoDraw(MaiBotPlugin):
                 raw = inline.get("data") if isinstance(inline, dict) else None
                 if isinstance(raw, str) and raw:
                     return await image_work(decode_image, raw)
-        if not images:
-            raise RuntimeError("Gemini 响应里没有图片")
-        return images[0]
+        return None
 
     async def _gemini(self, prompt: str, task: Optional[DrawTask] = None) -> bytes:
         cfg = self.config.gemini
@@ -793,7 +800,7 @@ class NekoDraw(MaiBotPlugin):
     def _status_text(self, stream_id: str) -> str:
         task = self._latest_task(stream_id)
         if task is None:
-            return "本聊天没有可查的任务，不能据历史提交回执判断结果。"
+            return "本聊天没有可查的绘图任务。"
         return task.summary(include_error=True)
 
     @API('life_v1', version='1', public=True, description='签名Life配图任务，只接收独立授权且配对的会话')
@@ -897,9 +904,9 @@ class NekoDraw(MaiBotPlugin):
 
     async def _run_task(self, task: DrawTask) -> None:
         try:
-            outcome = await self._execute_task(task)
+            task.outcome = await self._execute_task(task)
             if task.life_policy is None and self._current(task.generation):
-                await self._notify_completion(task, outcome)
+                await self._notify_completion(task)
         finally:
             self._runners.pop(task.task_id, None)
 
@@ -948,7 +955,7 @@ class NekoDraw(MaiBotPlugin):
             return "图片已发送。"
         except asyncio.CancelledError:
             uncertain = sending or task.status in {"running", "retrying"}
-            task.touch("unknown" if uncertain else "failed", error="任务已取消；已发起的外部执行或发送结果未知，不自动重试或补发" if uncertain else "插件已卸载，任务取消")
+            task.touch("unknown" if uncertain else "failed", error="任务已取消；已发起的执行或发送结果未确认。" if uncertain else "插件已卸载，任务取消")
             raise
         except AdmissionExpired:
             task.touch('failed', error='准备或排队超时，未提交供应商。')
@@ -960,7 +967,7 @@ class NekoDraw(MaiBotPlugin):
             message = self._policy_feedback(task.prompt, str(exc))
             task.touch("failed", error=message)
             self.ctx.logger.info("任务 %s 被接口以 400 拒绝：%s", task.task_id, message[:300])
-            return "生图接口拒绝了请求（HTTP 400）。请勿猜测原因。"
+            return "生图接口拒绝了请求（HTTP 400）。"
         except Exception as exc:
             message = self._redact(str(exc))
             self.ctx.logger.error("任务 %s 失败：%s", task.task_id, message[:500])
@@ -974,7 +981,7 @@ class NekoDraw(MaiBotPlugin):
         finally:
             task.images = []
 
-    async def _notify_completion(self, task: DrawTask, outcome: str) -> None:
+    async def _notify_completion(self, task: DrawTask) -> None:
         if task.completion_attempted:
             return
         # Once the Host call has started, timeout or cancellation cannot prove
@@ -984,7 +991,7 @@ class NekoDraw(MaiBotPlugin):
             async with asyncio.timeout(5):
                 result = await self.ctx.maisaka.proactive.trigger(
                     stream_id=task.stream_id,
-                    intent=task.completion_intent(outcome),
+                    intent=task.completion_intent(),
                     reason="绘图任务结束",
                     metadata={"draw_task_id": task.task_id, "draw_status": task.status},
                 )
@@ -1206,17 +1213,17 @@ class NekoDraw(MaiBotPlugin):
         )
         if self_reference_enabled:
             portrait = (
-                "新画机器人自己或改图需核对其外貌时，设 use_self_reference=true，不必先调用query_memory。"
-                "参考图只定外貌；不可用时直接说明，不改走纯文生图。"
+                "新画机器人自己或改图需核对其外貌时，设 use_self_reference=true，直接使用角色参考图。"
+                "参考图只定外貌。"
             )
         else:
             portrait = (
                 "新画自画像先调用 query_memory，只查可辨认的外貌。"
-                "改图仅在需要补机器人外貌时查记忆；查不到就说明。"
+                "改图在需要补机器人外貌时查记忆。"
             )
         return scope + portrait + (
             "穿搭按本次要求或聊天设定；今日穿搭（OOTD）未指定时设计新搭配，不照搬旧衣服。"
-            "自然语言、标签或混合描述均可。不要编造消息 ID、路径或真实经历。"
+            "自然语言、标签或混合描述均可。改图用本聊天的真实源图编号；区分画面设定和真实经历。"
         )
 
     def _rewrite_draw_tool_hints(self, kwargs: Dict[str, Any]) -> bool:
@@ -1285,7 +1292,7 @@ class NekoDraw(MaiBotPlugin):
     async def draw(self, prompt: str = "", use_self_reference: bool = False, aspect_ratio: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
         identity = self._tool_identity(kwargs.get("_host_context"))
         if identity is None:
-            return {"success": False, "content": "无法核实当前聊天，本次未提交。请管理员检查会话路由。"}
+            return {"success": False, "content": "无法核实当前聊天，本次未提交。"}
         return await self._draw(prompt, use_self_reference, aspect_ratio, **identity)
 
     @admitted
@@ -1304,12 +1311,12 @@ class NekoDraw(MaiBotPlugin):
         if not self.config.plugin.enabled:
             return {"success": False, "content": "生图插件未启用"}
         if not text:
-            return {"success": False, "content": "请描述要画什么。"}
+            return {"success": False, "content": "缺少绘图描述，本次未提交。"}
         if not stream_id:
             return {"success": False, "content": "找不到当前聊天"}
         active = self._active_task(stream_id)
         if active is not None:
-            return {"success": False, "content": "上一张还没画完。\n" + active.summary()}
+            return {"success": False, "content": ACTIVE_TASK_FEEDBACK + active.summary()}
         images = None
         if use_self_reference:
             reference = self.config.self_portrait
@@ -1319,12 +1326,12 @@ class NekoDraw(MaiBotPlugin):
             try:
                 images = [await image_work(read_reference, reference.reference_path)]
             except Exception:
-                return {"success": False, "content": "参考图无法使用，本次未提交。请管理员检查参考文件。"}
+                return {"success": False, "content": "参考图无法使用，本次未提交。"}
             if not self._current(generation) or settings != (self.config.self_portrait.enabled, self.config.self_portrait.reference_path):
                 return {"success": False, "content": "参考图设置已变更，本次未提交。"}
             active = self._active_task(stream_id)
             if active is not None:
-                return {"success": False, "content": "上一张还没画完。\n" + active.summary()}
+                return {"success": False, "content": ACTIVE_TASK_FEEDBACK + active.summary()}
             text = portrait_prompt(text)
         extra = {"aspect_ratio": ratio} if ratio else {}
         task = self._start_task(stream_id, text, str(kwargs.get("user_id") or ""), images, **extra) if images else self._start_task(stream_id, text, str(kwargs.get("user_id") or ""), **extra)
@@ -1340,7 +1347,7 @@ class NekoDraw(MaiBotPlugin):
         brief_description=EDIT_BRIEF,
         parameters=[
             ToolParameterInfo(name="prompt", param_type=ToolParamType.STRING, description="说明要改什么、保留什么。GIF 源图保留动画，其他动图取首帧。", required=True),
-            ToolParameterInfo(name="source_message_id", param_type=ToolParamType.STRING, description="本聊天的图片、表情包或引用消息 ID，也可用短编号或工具媒体索引。找不到源图就请用户补发。", required=True),
+            ToolParameterInfo(name="source_message_id", param_type=ToolParamType.STRING, description="本聊天的图片、表情包或引用消息 ID，也可用短编号或工具媒体索引。", required=True),
             ToolParameterInfo(name="source_image_index", param_type=ToolParamType.INTEGER, description="选普通图片的序号，从 0 开始；省略时保留多图和引用。不用于表情包。", required=False),
             ToolParameterInfo(name="use_self_reference", param_type=ToolParamType.BOOLEAN, description="需核对机器人外貌时使用已配置的参考图。只填 true 或 false。", required=False),
             ToolParameterInfo(name="aspect_ratio", param_type=ToolParamType.STRING,
@@ -1350,7 +1357,7 @@ class NekoDraw(MaiBotPlugin):
     async def edit_image(self, prompt: str = "", source_message_id: str = "", source_image_index: int | None = None, use_self_reference: bool = False, aspect_ratio: Optional[str] = None, **kwargs: Any) -> Dict[str, Any]:
         identity = self._tool_identity(kwargs.get("_host_context"))
         if identity is None:
-            return {"success": False, "content": "无法核实当前聊天，本次未提交。请管理员检查会话路由。"}
+            return {"success": False, "content": "无法核实当前聊天，本次未提交。"}
         return await self._edit_image(prompt, source_message_id, source_image_index, use_self_reference, aspect_ratio, **identity)
 
     @admitted
@@ -1368,19 +1375,19 @@ class NekoDraw(MaiBotPlugin):
         if not self.config.plugin.enabled or not stream_id:
             return {"success": False, "content": "当前聊天无法使用改图。"}
         if not prompt.strip():
-            return {"success": False, "content": "请说明要怎么改。"}
+            return {"success": False, "content": "缺少修改要求，本次未提交。"}
         active = self._active_task(stream_id)
         if active is not None:
-            return {"success": False, "content": "本聊天已有绘图任务，请等它结束。\n" + active.summary()}
+            return {"success": False, "content": ACTIVE_TASK_FEEDBACK + active.summary()}
         try:
             images = await resolve_edit_images(self.ctx, stream_id, source_message_id.strip(), kwargs.get("message"), self._image_cache, index=source_image_index)
         except Exception as exc:
-            return {"success": False, "content": "无法取得聊天源图：" + error_excerpt(self._redact(str(exc)), 300)}
+            return {"success": False, "content": "无法取得聊天源图，本次未提交。原因：" + error_excerpt(self._redact(str(exc)), 300)}
         if not self._current(generation):
             return {"success": False, "content": "插件状态已变更，本次未提交。"}
         source_count = len(images)
         if not images:
-            return {"success": False, "content": "没有找到可修改的原图，请补发。"}
+            return {"success": False, "content": "没有找到可修改的原图，本次未提交。"}
         ratio_origin = "显式参数"
         canvas = None
         if ratio in (None, "source"):
@@ -1397,14 +1404,14 @@ class NekoDraw(MaiBotPlugin):
             text += '\n高分辨率高帧'
         if use_self_reference:
             if source_count > 3:
-                return {"success": False, "content": "附角色参考时最多用 3 张源图。请用 source_image_index 选图。"}
+                return {"success": False, "content": "附角色参考时最多用 3 张聊天源图，本次未提交。source_image_index 可指定一张源图。"}
             settings = (self.config.self_portrait.enabled, self.config.self_portrait.reference_path)
             if not settings[0] or not settings[1]:
                 return {"success": False, "content": "未配置或启用角色参考图，本次未提交。"}
             try:
                 reference = await image_work(read_reference, settings[1])
             except Exception:
-                return {"success": False, "content": "参考图无法使用，本次未提交。请管理员检查参考文件。"}
+                return {"success": False, "content": "参考图无法使用，本次未提交。"}
             if not self._current(generation) or settings != (self.config.self_portrait.enabled, self.config.self_portrait.reference_path):
                 return {"success": False, "content": "参考图设置已变更，本次未提交。"}
             images = [*images, reference]
@@ -1413,7 +1420,7 @@ class NekoDraw(MaiBotPlugin):
             return {"success": False, "content": "插件已禁用，本次未提交。"}
         active = self._active_task(stream_id)
         if active is not None:
-            return {"success": False, "content": "本聊天已有绘图任务，请等它结束。\n" + active.summary()}
+            return {"success": False, "content": ACTIVE_TASK_FEEDBACK + active.summary()}
         task = self._start_task(stream_id, text, str(kwargs.get("user_id") or ""), images,
                                 aspect_ratio=ratio, aspect_ratio_origin=ratio_origin, source_canvas=canvas,
                                 aspect_ratio_automatic=aspect_ratio is None)
@@ -1430,7 +1437,7 @@ class NekoDraw(MaiBotPlugin):
     async def draw_status(self, **kwargs: Any) -> Dict[str, Any]:
         identity = self._tool_identity(kwargs.get("_host_context"))
         if identity is None:
-            return {"success": False, "content": "无法核实当前聊天，不能查询状态。"}
+            return {"success": False, "content": "无法核实当前聊天，查询未执行。"}
         return {"success": True, "content": self._status_text(identity["stream_id"])}
 
     @staticmethod
@@ -1525,7 +1532,7 @@ class NekoDraw(MaiBotPlugin):
             return False, "生图插件未启用", True
         active = self._active_task(stream_id)
         if active is not None:
-            return False, "上一张还没画完。\n" + active.summary(), True
+            return False, ACTIVE_TASK_FEEDBACK + active.summary(), True
         result = await self._draw(prompt=payload, **identity)
         return bool(result['success']), result['content'], True
 

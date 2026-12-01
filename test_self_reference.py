@@ -121,7 +121,9 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_planner_prefers_reference_without_path_or_memory_prerequisite(self):
         text=self.bot._planner_instruction(True)
-        self.assertIn('use_self_reference=true',text);self.assertIn('不必先调用query_memory',text)
+        self.assertIn('use_self_reference=true', text)
+        self.assertIn('直接使用角色参考图', text)
+        self.assertNotIn('query_memory', text)
         self.assertNotIn(str(self.path),text)
         result=await self.bot.configure_planner(stream_id='chat',items=[{'item_type':'UserMessageItem','parts':[{'type':'text','text':'画你自己在读书'}]}])
         self.assertIn('use_self_reference=true',json.dumps(result,ensure_ascii=False))

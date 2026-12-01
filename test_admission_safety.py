@@ -62,35 +62,46 @@ class Safety(unittest.IsolatedAsyncioTestCase):
         return post
 
     async def test_200_failure_matrix_never_posts_twice_or_falls_back(self):
+        url_image = Response(b'{"data":[{"url":"https://synthetic.invalid/result"}]}')
+        self.bot._send = AsyncMock()
         for editing in (False, True):
-            for case, response in (
-                ('invalid-json', Response(b'not-json')),
-                ('non-object', Response(b'[]')),
-                ('no-image', Response()),
-                ('corrupt-image', Response(json.dumps({'data': [{'b64_json': 'A' * 204}]}).encode())),
-                ('read-over-limit', Response(error=ValueError('response too large'))),
-                ('url-safety', Response(b'{"data":[{"url":"https://synthetic.invalid/result"}]}')),
-                ('url-timeout', Response(b'{"data":[{"url":"https://synthetic.invalid/result"}]}')),
+            for case, response, detail in (
+                ('invalid-json', Response(b'not-json'), '响应 JSON 无效'),
+                ('non-object', Response(b'[]'), '响应 JSON 无效'),
+                ('no-image', Response(), '响应中没有可提取的图片'),
+                ('corrupt-image', Response(json.dumps({'data': [{'b64_json': 'A' * 204}]}).encode()),
+                 '返回的图片未能读取或通过校验'),
+                ('read-over-limit', Response(error=ValueError('response too large')), '提交后响应读取失败'),
+                ('url-safety', url_image, '结果图片下载失败'),
+                ('url-timeout', url_image, '结果图片下载失败'),
+                ('url-403', url_image, '结果图片下载失败（下载地址返回 HTTP 403）'),
             ):
                 with self.subTest(editing=editing, case=case):
                     post = self.post(response)
-                    self.bot._download = AsyncMock(side_effect=TimeoutError() if case == 'url-timeout' else ValueError('unsafe URL'))
+                    download_errors = {'url-safety': 'unsafe URL', 'url-timeout': 'timed out', 'url-403': 'HTTP 403'}
+                    self.bot._download = AsyncMock(side_effect=mod.PublicFetchError(download_errors.get(case, 'unexpected download')))
                     self.bot._gemini = AsyncMock()
                     task = mod.DrawTask('test', 'chat', 'prompt', 'user')
                     task.images = [b'\x89PNG\r\n\x1a\nsource'] if editing else []
                     await self.bot._run_task(task)
                     self.assertEqual(task.status, 'unknown')
+                    self.assertIn('HTTP 200：' + detail, task.summary(include_error=True))
                     self.assertEqual(post.call_count, 1)
                     self.bot._gemini.assert_not_awaited()
+                    self.bot._send.assert_not_awaited()
 
     async def test_gemini_200_invalid_results_do_not_fallback(self):
         self.bot.config.general.provider = 'gemini'
         self.bot.config.general.fallback_provider = 'openai'
         self.bot._openai = AsyncMock()
-        for raw in (b'{}', b'{"candidates":[{"content":"invalid"}]}',
-                    b'{"candidates":[{"content":{"parts":[{"inlineData":{"data":"invalid"}}]}}]}'):
+        for raw, detail in (
+            (b'{}', '响应中没有可提取的图片'),
+            (b'{"candidates":[{"content":"invalid"}]}', '返回的图片未能读取或通过校验'),
+            (b'{"candidates":[{"content":{"parts":[{"inlineData":{"data":"invalid"}}]}}]}',
+             '返回的图片未能读取或通过校验'),
+        ):
             post = self.post(Response(raw))
-            with self.assertRaises(mod.GenerationUncertain):
+            with self.assertRaisesRegex(mod.GenerationUncertain, detail):
                 await self.bot._generate('prompt')
             self.assertEqual(post.call_count, 1)
         self.bot._openai.assert_not_awaited()

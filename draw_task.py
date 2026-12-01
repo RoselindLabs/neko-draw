@@ -14,15 +14,15 @@ _STATUS_LABELS = {
     "retrying": "重试中",
     "succeeded": "已发送",
     "failed": "失败",
-    "unknown": "结果未知（不自动重试或补发）",
+    "unknown": "结果未确认",
 }
 _PLANNER_STATUS = {
     "queued": "已排队，尚未开始。",
     "running": "正在出图。",
     "retrying": "正在重试。",
-    "succeeded": "已完成，图片已确认发送。无需再发图或专门提醒。",
-    "failed": "已失败或取消。需要原因时用 neko_draw_status；不要自动重画。",
-    "unknown": "结果未知。不要声称成功或确定失败，也不要重画或补发。",
+    "succeeded": "已完成，图片已确认发送。",
+    "failed": "已失败或取消。",
+    "unknown": "结果未确认。",
 }
 
 
@@ -49,6 +49,7 @@ class DrawTask:
         self.max_attempts = 1
         self.provider = ""
         self.error = ""
+        self.outcome = ""
         self.started = now
         self.updated = now
         self.terminal_at: Optional[float] = None
@@ -113,18 +114,12 @@ class DrawTask:
             self.terminal_hint_used or self.terminal_at is None or time.monotonic() >= self.terminal_at + 900
         ):
             return None
-        state = f"任务 {self.task_id}：{_PLANNER_STATUS[self.status]}"
+        state = f"任务 {self.task_id}：{self.outcome or _PLANNER_STATUS[self.status]}"
         if self.aspect_ratio:
             state += f" 请求画幅 {self.aspect_ratio}；" + (
                 self.aspect_ratio_feedback or "按接口能力处理，不保证输出尺寸"
             ) + "。"
-        return state + "\n以此状态为准；不要把旧回执当作新请求。"
+        return state
 
-    def completion_intent(self, outcome: str) -> str:
-        if self.status == "succeeded":
-            follow_up = "原聊天已有图片，可以不另回复。"
-        elif self.status == "unknown":
-            follow_up = "如果对方还在等，只在原聊天说明哪一步没确认。"
-        else:
-            follow_up = "如果对方还在等，可在原聊天简单说明。"
-        return f"绘图任务 {self.task_id}：{outcome}{follow_up}无需查进度；不要据此重画或补发。"
+    def completion_intent(self) -> str:
+        return f"绘图任务 {self.task_id}：{self.outcome}"

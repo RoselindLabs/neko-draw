@@ -391,7 +391,7 @@ class AspectRatioTests(unittest.IsolatedAsyncioTestCase):
                     for definition in result['modified_kwargs']['tool_definitions']:
                         function = definition['function']
                         self.assertNotIn('aspect_ratio', function['description'])
-                        self.assertIn('不要主动添加aspect_ratio', function['parameters']['properties']['aspect_ratio']['description'])
+                        self.assertIn('显式比例在提交前被拒绝', function['parameters']['properties']['aspect_ratio']['description'])
                     self.assertNotIn('aspect_ratio', result['modified_kwargs']['messages'][-1]['content'])
                     self.assertNotIn('按画面主动选择', result['modified_kwargs']['messages'][-1]['content'])
 
