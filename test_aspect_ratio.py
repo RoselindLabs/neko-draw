@@ -146,6 +146,32 @@ class AspectRatioTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn(self.sources[0], wire)
         self.assertEqual(self.bot.config.openai.size, '1024x1024')
 
+    async def test_image_generation_can_request_and_use_inline_result_instead_of_url(self):
+        self.bot.config.openai.generation_response_format = 'b64_json'
+        self.bot._download = AsyncMock(side_effect=AssertionError('inline image should not download'))
+        encoded = base64.b64encode(image_bytes((1, 1))).decode()
+        self.response_override = Response(json.dumps({'data': [{
+            'b64_json': encoded, 'url': 'https://synthetic.invalid/result',
+        }]}).encode())
+
+        result, task = await self.invoke(aspect_ratio='9:16')
+        self.assertTrue(result['success'])
+        self.assertEqual(task.status, 'succeeded')
+        self.assertEqual(len(self.posts), 1)
+        url, request = self.posts[0]
+        self.assertTrue(url.endswith('/images/generations'))
+        self.assertEqual(request['json']['response_format'], 'b64_json')
+        self.assertEqual(request['json']['size'], '864x1536')
+        self.assertIn('send.image', [call['capability'] for call in self.rpc_calls])
+        self.bot._download.assert_not_awaited()
+
+        _, task = await self.invoke('neko_edit_image', source_message_id='m', aspect_ratio='source')
+        self.assertEqual(task.status, 'succeeded')
+        writer = types.SimpleNamespace(write=AsyncMock())
+        await self.posts[-1][1]['data']().write(writer)
+        wire = b''.join(call.args[0] for call in writer.write.await_args_list)
+        self.assertNotIn(b'name="response_format"', wire)
+
     async def test_image_edit_can_request_and_use_inline_result_instead_of_url(self):
         self.bot.config.openai.edit_response_format = 'b64_json'
         self.bot._download = AsyncMock(side_effect=AssertionError('inline image should not download'))

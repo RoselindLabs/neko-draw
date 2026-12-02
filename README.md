@@ -1,5 +1,9 @@
 # Neko 生图
 
+## 1.5.4：兼容网关的文生图可直接返回图片
+
+网关的 `/v1/images/generations` 支持 `response_format` 时，将 `[openai].generation_response_format` 设为 `"b64_json"`，即可请求内联图片。Draw 优先解码有效的 Base64，省去下载结果链接；只有链接时仍按原流程取图。默认 `"auto"` 保留原请求参数，与改图的 `edit_response_format` 分开设置。
+
 ## 1.5.3：兼容网关的改图可直接返回图片
 
 使用支持 `response_format` 的兼容网关（例如支持该字段的 [New API 改图接口](https://docs2.newapi.pro/en/docs/api/ai-model/images/openai/post-v1-images-edits)）时，可将 `[openai].edit_response_format` 设为 `"b64_json"`，让 `/v1/images/edits` 直接返回图片数据。网关回传有效 Base64 时，Draw 优先读取它，省去结果链接下载。默认 `"auto"` 沿用原请求，适用于官方 GPT Image；选项只作用于 Images 改图，网关仍返回链接时按原流程取图。

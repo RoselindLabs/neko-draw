@@ -29,6 +29,8 @@ size = "1024x1024"
 # auto：先 /v1/images/generations，失败再 /v1/chat/completions。
 # images 或 chat：只用其中一种。
 mode = "auto"
+# 文生图网关支持时可设 b64_json；auto 保留原请求参数。
+generation_response_format = "auto"
 # 改图接口支持时可设 b64_json；auto 使用接口原有返回格式。
 edit_response_format = "auto"
 # 国内中转留空。要走本机 mihomo 就填 http://127.0.0.1:7890。

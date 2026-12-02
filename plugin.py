@@ -240,6 +240,11 @@ class OpenAIConfig(PluginConfigBase):
         default="auto",
         description="auto=官方生图接口明确未执行时才改试聊天补全；成功响应后取图失败不改试",
     )
+    generation_response_format: Literal["auto", "b64_json"] = Field(
+        default="auto",
+        description="文生图默认沿用原请求参数；网关支持时可选 b64_json，让响应直接带图片数据。",
+        json_schema_extra={"label": "文生图结果格式"},
+    )
     edit_response_format: Literal["auto", "b64_json"] = Field(
         default="auto",
         description="改图默认沿用网关返回格式；网关支持时可选 b64_json，让响应直接带图片数据。",
@@ -564,7 +569,7 @@ class NekoDraw(MaiBotPlugin):
         payload: Dict[str, Any] = {"model": cfg.model.strip(), "prompt": prompt, "n": 1}
         if cfg.size.strip():
             payload["size"] = cfg.size.strip()
-        if "gpt-image" not in cfg.model.lower():
+        if cfg.generation_response_format == "b64_json" or "gpt-image" not in cfg.model.lower():
             payload["response_format"] = "b64_json"
         body = await self._post_json(f"{root}/v1/images/generations", payload, headers, cfg.proxy)
         return await self._openai_result(body, cfg.proxy)
