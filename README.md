@@ -1,5 +1,9 @@
 # Neko 生图
 
+## 1.5.5：改图兼容单个表情包的序号 0
+
+单图、表情包和引用建议省略 `source_image_index`。填 `0` 时优先按普通图片序号读取；若宿主未找到普通图，仅接受同一聊天、指定真实消息内唯一的表情包。不会改用引用、缓存或邻近消息。选中纯文字时会提示改用原图消息 ID。
+
 ## 1.5.4：兼容网关的文生图可直接返回图片
 
 网关的 `/v1/images/generations` 支持 `response_format` 时，将 `[openai].generation_response_format` 设为 `"b64_json"`，即可请求内联图片。Draw 优先解码有效的 Base64，省去下载结果链接；只有链接时仍按原流程取图。默认 `"auto"` 保留原请求参数，与改图的 `edit_response_format` 分开设置。

@@ -37,6 +37,39 @@ def animation(fmt):
 
 
 class Sources(unittest.IsolatedAsyncioTestCase):
+    async def test_zero_selects_only_exact_single_sticker(self):
+        gif = animation('GIF')
+        msg = dict(sticker(gif, '-123'), session_id='chat', reply_to='other')
+        msg['raw_message'].insert(0, {'type': 'text', 'data': 'edit'})
+        ctx = types.SimpleNamespace(call_capability=AsyncMock(side_effect=[
+            {'success': False}, {'success': True, 'message': msg}]))
+        self.assertEqual(await resolve_edit_images(ctx, 'chat', '-123', index=0), [gif])
+        ctx.call_capability.assert_awaited_with('message.get_by_id', chat_id='chat',
+                                                message_id='-123', include_binary_data=True)
+
+    async def test_zero_never_substitutes_other_media(self):
+        cache = ImageCache()
+        cache.put('chat', message('sticker'))
+        for msg in [dict(sticker(), session_id='other'), sticker(mid='other'),
+                    dict(sticker(), message_segments=[{'type': 'image'}]),
+                    dict(sticker(), raw_message=sticker()['raw_message'] * 2),
+                    sticker(b'corrupt'), dict(sticker(), raw_message=[{'type': 'emoji'}]),
+                    dict(message('sticker'), reply_to='other')]:
+            with self.subTest(msg=msg):
+                ctx = types.SimpleNamespace(call_capability=AsyncMock(side_effect=[
+                    {'success': False}, {'success': True, 'message': msg}]))
+                with self.assertRaises(ValueError):
+                    await resolve_edit_images(ctx, 'chat', 'sticker', cache=cache, index=0)
+                self.assertEqual(ctx.call_capability.await_count, 2)
+
+    async def test_text_message_identifies_wrong_source(self):
+        text = {'message': {'message_id': 'txt', 'raw_message': [{'type': 'text'}]}}
+        for index in (None, 0):
+            replies = [text] if index is None else [{'success': False}, text]
+            ctx = types.SimpleNamespace(call_capability=AsyncMock(side_effect=replies))
+            with self.assertRaisesRegex(ValueError, 'source_message_id'):
+                await resolve_edit_images(ctx, 'chat', 'txt', current=message(), index=index)
+
     async def test_context_alias_and_tool_media_fallback_stay_in_current_chat(self):
         for reference in ['a7', 'tool-media-3']:
             async def fetch(cap, reference=reference, **kw):

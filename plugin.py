@@ -1361,7 +1361,7 @@ class NekoDraw(MaiBotPlugin):
         parameters=[
             ToolParameterInfo(name="prompt", param_type=ToolParamType.STRING, description="说明要改什么、保留什么。GIF 源图保留动画，其他动图取首帧。", required=True),
             ToolParameterInfo(name="source_message_id", param_type=ToolParamType.STRING, description="本聊天的图片、表情包或引用消息 ID，也可用短编号或工具媒体索引。", required=True),
-            ToolParameterInfo(name="source_image_index", param_type=ToolParamType.INTEGER, description="选普通图片的序号，从 0 开始；省略时保留多图和引用。不用于表情包。", required=False),
+            ToolParameterInfo(name="source_image_index", param_type=ToolParamType.INTEGER, description="从多张普通图片中选一张时填写，从 0 开始。单图、表情包和引用请省略；单个表情包也接受 0。", required=False),
             ToolParameterInfo(name="use_self_reference", param_type=ToolParamType.BOOLEAN, description="需核对机器人外貌时使用已配置的参考图。只填 true 或 false。", required=False),
             ToolParameterInfo(name="aspect_ratio", param_type=ToolParamType.STRING,
                               description=EDIT_RATIO_HINT, enum_values=[*ASPECT_RATIOS, "source"], required=False),

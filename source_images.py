@@ -22,6 +22,13 @@ class MissingSourceImages(ValueError):
     """A valid lookup has no readable source; not a decode/limit failure."""
 
 
+class ContextImageUnavailable(ValueError):
+    """The host did not resolve an ordinary image in this context."""
+
+
+NO_MEDIA = '所选消息本身没有图片或表情包，请将 source_message_id 改为原图或表情包所在消息的 ID。'
+
+
 async def resolve_context_image(ctx, stream_id, source_id, index=0):
     """One explicitly selected context image; never substitute another index."""
     if not stream_id or not isinstance(source_id, str) or not source_id.strip():
@@ -30,6 +37,8 @@ async def resolve_context_image(ctx, stream_id, source_id, index=0):
         raise ValueError('source_image_index 必须是非负整数，从 0 开始')
     result = await ctx.call_capability('maisaka.context.resolve_image',
                                        stream_id=stream_id, source_id=source_id.strip(), index=index)
+    if isinstance(result, dict) and result.get('success') is False:
+        raise ContextImageUnavailable('上下文图片不可读取，请补发或改用真实消息 ID')
     if not isinstance(result, dict) or result.get('success') is not True:
         raise ValueError('上下文图片不可读取，请补发或改用真实消息 ID')
     image = result.get('image')
@@ -46,7 +55,34 @@ async def resolve_edit_images(ctx, stream_id, source_id='', current=None, cache=
     if index is not None:
         # Explicit selection is authoritative: an invalid index must not turn
         # into all images / another cached picture / a quote fallback.
-        return await resolve_context_image(ctx, stream_id, source_id, index)
+        try:
+            return await resolve_context_image(ctx, stream_id, source_id, index)
+        except ContextImageUnavailable:
+            mid = source_id.strip()
+            if index != 0 or mid.startswith('tool_result:'):
+                raise
+            # The host indexes ImageComponent only. A single sticker can be
+            # position zero only when this exact message has no ordinary image.
+            result = await ctx.call_capability('message.get_by_id', chat_id=stream_id,
+                                               message_id=mid, include_binary_data=True)
+            if not isinstance(result, dict) or result.get('success') is False:
+                raise
+            messages = unwrap(result)
+            if len(messages) != 1:
+                raise
+            msg = messages[0]
+            if msg.get('message_id') != mid or msg.get('session_id', stream_id) != stream_id:
+                raise
+            parts = segments(msg)
+            media = [s for s in parts if s.get('type') in ('image', 'emoji')]
+            if not media and parts:
+                raise ValueError(NO_MEDIA) from None
+            if len(media) != 1 or media[0]['type'] != 'emoji':
+                raise
+            images = await image_work(extract, msg)
+            if not images:
+                raise ValueError('所选表情包缺少原图数据，请重新发送表情包。') from None
+            return images
     try:
         return await resolve_images(ctx, stream_id, source_id, current, cache)
     except MissingSourceImages:
@@ -197,6 +233,10 @@ async def resolve_images(ctx, stream_id, message_id='', current=None, cache=None
             raise
         messages = unwrap(result)
         images = await collect(messages[0], depth) if messages else list(cached)
+        if not images and message_id and depth == 0 and messages and messages[0].get('message_id') == mid:
+            parts = segments(messages[0])
+            if parts and not any(s.get('type') in ('image', 'emoji') for s in parts):
+                raise ValueError(NO_MEDIA)
         if len(images) > MAX_IMAGES:
             raise ValueError('一次最多使用 4 张源图')
         return images
