@@ -1,6 +1,8 @@
 """Resolve real images inside one MaiBot chat; never turn descriptions into inputs."""
 import base64
+import hashlib
 import io
+import re
 import time
 import warnings
 from collections import OrderedDict
@@ -29,7 +31,7 @@ class ContextImageUnavailable(ValueError):
 NO_MEDIA = '所选消息本身没有图片或表情包，请将 source_message_id 改为原图或表情包所在消息的 ID。'
 
 
-async def resolve_context_image(ctx, stream_id, source_id, index=0):
+async def resolve_context_image(ctx, stream_id, source_id, index=0, *, expected_hash=None):
     """One explicitly selected context image; never substitute another index."""
     if not stream_id or not isinstance(source_id, str) or not source_id.strip():
         raise ValueError('上下文取图需要当前聊天和真实图片来源编号')
@@ -44,6 +46,8 @@ async def resolve_context_image(ctx, stream_id, source_id, index=0):
     image = result.get('image')
     if not isinstance(image, dict):
         raise ValueError('宿主未返回上下文图片字节')
+    if expected_hash and image.get('binary_hash') != expected_hash:
+        raise ValueError('上下文图片与所选消息不一致，请重新选择原图。')
     # Reuse the same bounded Base64, pixel, format and animation validation.
     images = await image_work(extract, {'message_segments': [dict(image, type='image')]})
     if len(images) != 1:
@@ -63,15 +67,8 @@ async def resolve_edit_images(ctx, stream_id, source_id='', current=None, cache=
                 raise
             # The host indexes ImageComponent only. A single sticker can be
             # position zero only when this exact message has no ordinary image.
-            result = await ctx.call_capability('message.get_by_id', chat_id=stream_id,
-                                               message_id=mid, include_binary_data=True)
-            if not isinstance(result, dict) or result.get('success') is False:
-                raise
-            messages = unwrap(result)
-            if len(messages) != 1:
-                raise
-            msg = messages[0]
-            if msg.get('message_id') != mid or msg.get('session_id', stream_id) != stream_id:
+            msg = await fetch_message(ctx, stream_id, mid)
+            if msg is None:
                 raise
             parts = segments(msg)
             media = [s for s in parts if s.get('type') in ('image', 'emoji')]
@@ -79,10 +76,7 @@ async def resolve_edit_images(ctx, stream_id, source_id='', current=None, cache=
                 raise ValueError(NO_MEDIA) from None
             if len(media) != 1 or media[0]['type'] != 'emoji':
                 raise
-            images = await image_work(extract, msg)
-            if not images:
-                raise ValueError('所选表情包缺少原图数据，请重新发送表情包。') from None
-            return images
+            return await read_message_media(ctx, stream_id, msg, cache, selected=True)
     try:
         return await resolve_images(ctx, stream_id, source_id, current, cache)
     except MissingSourceImages:
@@ -111,7 +105,8 @@ class ImageCache:
         mid = str(message.get('message_id') or '')
         images = extract(message) if images is None else images
         if mid and images:
-            self.entries[(stream, mid)] = (time.monotonic() + 1800, images)
+            # Quote traversal appends to the caller's list after caching.
+            self.entries[(stream, mid)] = (time.monotonic() + 1800, list(images))
             self.entries.move_to_end((stream, mid))
         self.prune()
 
@@ -186,29 +181,110 @@ def segments(message):
             for s in (message.get(key) or []) if isinstance(s, dict)]
 
 
+async def fetch_message(ctx, stream_id, mid):
+    if not stream_id or not mid:
+        raise ValueError('取图需要当前聊天和消息 ID')
+    result = await ctx.call_capability('message.get_by_id', chat_id=stream_id,
+                                       message_id=mid, include_binary_data=True)
+    if isinstance(result, dict) and result.get('success') is False:
+        raise ValueError('宿主读取消息失败')
+    messages = unwrap(result)
+    if not messages:
+        return None
+    msg = messages[0]
+    if len(messages) != 1 or msg.get('message_id') != mid or msg.get('session_id', stream_id) != stream_id:
+        raise ValueError('宿主返回的消息与指定聊天或消息 ID 不一致')
+    return msg
+
+
+def inline_data(segment):
+    for source in (segment, segment.get('data')):
+        if isinstance(source, dict):
+            for key in ('binary_data_base64', 'base64', 'image_base64', 'file_base64'):
+                if source.get(key):
+                    return source[key]
+    return None
+
+
+def decode_source(raw, expected_hash=None):
+    if not isinstance(raw, str) or not raw:
+        raise ValueError('源图数据为空或格式错误')
+    if len(raw) > MAX_BYTES * 4 // 3 + 1024:
+        raise ValueError('单张源图不能超过 10 MiB')
+    if raw.startswith('data:image/'):
+        raw = raw.split(',', 1)[-1]
+    data = base64.b64decode(''.join(raw.split()), validate=True)
+    # Compare original bytes before animated WebP/APNG first-frame conversion.
+    if expected_hash and hashlib.sha256(data).hexdigest() != expected_hash:
+        raise ValueError('表情包原图与消息摘要不一致')
+    return normalize_source_image(data)
+
+
+def add_image(images, data):
+    if data not in images:
+        if len(images) >= MAX_IMAGES:
+            raise ValueError('一次最多使用 4 张源图')
+        images.append(data)
+
+
 def extract(message):
     images = []
     for segment in segments(message):
         if segment.get('type') not in ('image', 'emoji'):
             continue
-        for source in (segment, segment.get('data')):
-            if not isinstance(source, dict):
-                continue
-            raw = next((source.get(k) for k in ('binary_data_base64', 'base64', 'image_base64', 'file_base64') if source.get(k)), '')
-            if not isinstance(raw, str) or not raw:
-                continue
-            if len(raw) > MAX_BYTES * 4 // 3 + 1024:
-                raise ValueError('单张源图不能超过 10 MiB')
-            if raw.startswith('data:image/'):
-                raw = raw.split(',', 1)[-1]
-            data = base64.b64decode(''.join(raw.split()), validate=True)
-            if len(data) > MAX_BYTES:
-                raise ValueError('单张源图不能超过 10 MiB')
-            data = normalize_source_image(data)
-            if data not in images:
-                images.append(data)
-            if len(images) > MAX_IMAGES:
-                raise ValueError('一次最多使用 4 张源图')
+        raw = inline_data(segment)
+        if raw:
+            add_image(images, decode_source(raw))
+    return images
+
+
+def cached_by_hash(images):
+    return {hashlib.sha256(image).hexdigest(): image for image in images}
+
+
+async def read_sticker(ctx, digest: str) -> bytes:
+    result = await ctx.call_capability('emoji.get_by_hash', hash=digest)
+    if not isinstance(result, dict) or result.get('success') is not True:
+        raise ValueError('宿主读取表情包失败。')
+    item = result.get('emoji')
+    if not isinstance(item, dict) or item.get('hash') != digest:
+        raise ValueError('宿主未提供匹配的表情包原图，请重新发送为普通图片。')
+    return await image_work(decode_source, item.get('base64'), digest)
+
+
+async def read_message_media(ctx, stream_id, msg, cache, *, selected=False):
+    """Only called for the exact message returned by the chat-scoped host lookup."""
+    mid = msg['message_id']
+    media = [s for s in segments(msg) if s.get('type') in ('image', 'emoji')]
+    cached = cache.get(stream_id, mid) if cache else []
+    known = await image_work(cached_by_hash, cached) if cached and any(not inline_data(s) for s in media) else {}
+    images = []
+    image_index = 0
+    for part in media:
+        kind = part['type']
+        raw = inline_data(part)
+        digest = part.get('hash')
+        if raw:
+            data = await image_work(decode_source, raw)
+        elif not selected and not digest and len(media) == len(cached) == 1:
+            # Legacy unindexed messages may have neither inline bytes nor a hash.
+            data = cached[0]
+        elif not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest):
+            raise ValueError('消息缺少可核对的原图摘要，请重新发送图片或表情包。')
+        elif digest in known:
+            data = known[digest]
+        elif kind == 'emoji':
+            # Never accept a hash from tool arguments, a description or a quote stub.
+            if msg.get('session_id') != stream_id:
+                raise ValueError('无法核实表情包所属聊天。')
+            data = await read_sticker(ctx, digest)
+            known[digest] = data
+        else:
+            # Host indices count ordinary images only, including inline ones.
+            data, = await resolve_context_image(ctx, stream_id, mid, image_index, expected_hash=digest)
+        add_image(images, data)
+        if kind == 'image':
+            image_index += 1
     return images
 
 
@@ -225,16 +301,14 @@ async def resolve_images(ctx, stream_id, message_id='', current=None, cache=None
         seen.add(mid)
         cached = cache.get(stream_id, mid) if cache else []
         try:
-            result = await ctx.call_capability('message.get_by_id', chat_id=stream_id,
-                                              message_id=mid, include_binary_data=True)
-        except Exception:
+            msg = await fetch_message(ctx, stream_id, mid)
+        except RuntimeError:
             if cached:
                 return list(cached)  # Only this chat's exact message cache.
             raise
-        messages = unwrap(result)
-        images = await collect(messages[0], depth) if messages else list(cached)
-        if not images and message_id and depth == 0 and messages and messages[0].get('message_id') == mid:
-            parts = segments(messages[0])
+        images = await collect(msg, depth) if msg else list(cached)
+        if not images and message_id and depth == 0 and msg:
+            parts = segments(msg)
             if parts and not any(s.get('type') in ('image', 'emoji') for s in parts):
                 raise ValueError(NO_MEDIA)
         if len(images) > MAX_IMAGES:
@@ -246,7 +320,8 @@ async def resolve_images(ctx, stream_id, message_id='', current=None, cache=None
         if not authoritative and mid in own_images:
             images = list(own_images[mid])
         else:
-            images = await image_work(extract, message)
+            images = (await read_message_media(ctx, stream_id, message, cache) if authoritative
+                      else await image_work(extract, message))
             if images:
                 # Host may have compressed the image since the receive hook.
                 # Prefer fresh bytes rather than supplying two versions.
@@ -254,7 +329,7 @@ async def resolve_images(ctx, stream_id, message_id='', current=None, cache=None
                     own_images[mid] = list(images)
                     if cache:
                         cache.put(stream_id, message, images=images)
-            elif cache:
+            elif cache and not authoritative:
                 images = cache.get(stream_id, mid)
         refs = [message.get(k) for k in ('reply_to', 'reply_message_id', 'quote_message_id', 'quoted_message_id')]
         for key in ('reply', 'quote', 'quoted_message'):
@@ -269,12 +344,7 @@ async def resolve_images(ctx, stream_id, message_id='', current=None, cache=None
         for ref in refs:
             if isinstance(ref, (str, int)):
                 for image in await lookup(ref, depth + 1):
-                    if image not in images:
-                        images.append(image)
-                    if len(images) > MAX_IMAGES:
-                        raise ValueError('一次最多使用 4 张源图')
-        if len(images) > MAX_IMAGES:
-            raise ValueError('一次最多使用 4 张源图')
+                    add_image(images, image)
         return images
 
     # Explicit IDs must not silently fall back to unrelated recent pictures.
@@ -285,8 +355,7 @@ async def resolve_images(ctx, stream_id, message_id='', current=None, cache=None
         # must not suppress retrieval of the stripped current image.
         images = await lookup(current.get('message_id'))
         for image in await collect(current, authoritative=False):
-            if image not in images:
-                images.append(image)
+            add_image(images, image)
     else:
         images = []
     if len(images) > MAX_IMAGES:

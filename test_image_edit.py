@@ -1,5 +1,6 @@
 import base64
 import asyncio
+import hashlib
 import importlib.util
 import io
 import pathlib
@@ -37,6 +38,73 @@ def animation(fmt):
 
 
 class Sources(unittest.IsolatedAsyncioTestCase):
+    async def test_history_sticker_restored_from_host_hash_with_and_without_index(self):
+        gif = animation('GIF')
+        digest = hashlib.sha256(gif).hexdigest()
+        msg = {'message_id': '-12', 'session_id': 'chat', 'raw_message': [
+            {'type': 'text', 'data': 'edit'}, {'type': 'emoji', 'hash': digest, 'data': 'caption'}]}
+        for index in (0, None):
+            replies = [{'success': False}] if index == 0 else []
+            replies.extend([{'success': True, 'message': msg}, {'success': True, 'emoji': {
+                'hash': digest, 'base64': base64.b64encode(gif).decode()}}])
+            ctx = types.SimpleNamespace(call_capability=AsyncMock(side_effect=replies))
+            cache = ImageCache()
+            cache.put('chat', sticker(mid='-12'))  # stale bytes must not win
+            self.assertEqual(await resolve_edit_images(ctx, 'chat', '-12', cache=cache, index=index), [gif])
+            ctx.call_capability.assert_awaited_with('emoji.get_by_hash', hash=digest)
+
+    async def test_history_matching_cached_sticker_needs_no_media_rpc(self):
+        cache = ImageCache()
+        cache.put('chat', sticker())
+        msg = {'message_id': 'sticker', 'session_id': 'chat', 'raw_message': [
+            {'type': 'emoji', 'hash': hashlib.sha256(PNG).hexdigest()}]}
+        ctx = types.SimpleNamespace(call_capability=AsyncMock(side_effect=[{'success': False}, {'message': msg}]))
+        self.assertEqual(await resolve_edit_images(ctx, 'chat', 'sticker', cache=cache, index=0), [PNG])
+        self.assertEqual(ctx.call_capability.await_count, 2)
+
+    async def test_incomplete_mixed_message_never_submits_partial_selection(self):
+        digest = hashlib.sha256(PNG).hexdigest()
+        msg = dict(message(), session_id='chat')
+        msg['message_segments'].append({'type': 'emoji', 'hash': digest})
+        for item in (None, {'hash': '0' * 64, 'base64': base64.b64encode(PNG).decode()},
+                     {'hash': digest, 'base64': base64.b64encode(PNG + b'changed').decode()}):
+            ctx = types.SimpleNamespace(call_capability=AsyncMock(side_effect=[
+                {'message': msg}, {'success': True, 'emoji': item}]))
+            with self.assertRaises(ValueError):
+                await resolve_edit_images(ctx, 'chat', 'img')
+            self.assertEqual(ctx.call_capability.await_count, 2)
+
+    async def test_mixed_quote_restores_in_order_without_polluting_parent_cache(self):
+        gif = animation('GIF')
+        other = PNG + b'other'
+        msg = message('parent')
+        msg['reply_to'] = 'quoted'
+        quoted = dict(message('quoted'), session_id='chat')
+        digest = hashlib.sha256(gif).hexdigest()
+        quoted['message_segments'].extend([{'type': 'emoji', 'hash': digest},
+                                          {'type': 'image', 'hash': hashlib.sha256(other).hexdigest()}])
+        ctx = types.SimpleNamespace(call_capability=AsyncMock(side_effect=[
+            {'message': msg}, {'message': quoted},
+            {'success': True, 'emoji': {'hash': digest, 'base64': base64.b64encode(gif).decode()}},
+            {'success': True, 'image': {'binary_data_base64': base64.b64encode(other).decode(),
+                                       'binary_hash': hashlib.sha256(other).hexdigest()}}]))
+        cache = ImageCache()
+        self.assertEqual(await resolve_images(ctx, 'chat', 'parent', cache=cache), [PNG, gif, other])
+        ctx.call_capability.assert_awaited_with('maisaka.context.resolve_image', stream_id='chat',
+                                                source_id='quoted', index=1)
+        self.assertEqual(cache.get('chat', 'parent'), [PNG])
+
+    async def test_hash_lookup_requires_verified_message_and_server_hash(self):
+        digest = hashlib.sha256(PNG).hexdigest()
+        for session, mid, value in [('other', 'id', digest), ('chat', 'other', digest), ('chat', 'id', '../bad'),
+                                    (None, 'id', digest)]:
+            msg = {'message_id': mid, 'session_id': session, 'raw_message': [
+                {'type': 'emoji', 'data': digest, 'hash': value}]}
+            ctx = types.SimpleNamespace(call_capability=AsyncMock(return_value={'message': msg}))
+            with self.assertRaises(ValueError):
+                await resolve_edit_images(ctx, 'chat', 'id')
+            self.assertEqual(ctx.call_capability.await_count, 1)
+
     async def test_zero_selects_only_exact_single_sticker(self):
         gif = animation('GIF')
         msg = dict(sticker(gif, '-123'), session_id='chat', reply_to='other')
@@ -114,7 +182,7 @@ class Sources(unittest.IsolatedAsyncioTestCase):
         for value in [sticker(b'corrupt')]:
             ctx = types.SimpleNamespace(call_capability=AsyncMock(return_value={'message': value}))
             with self.assertRaises(ValueError):
-                await resolve_edit_images(ctx, 'chat', 'img')
+                await resolve_edit_images(ctx, 'chat', 'sticker')
             self.assertEqual(ctx.call_capability.await_count, 1)
         ctx = types.SimpleNamespace(call_capability=AsyncMock(side_effect=RuntimeError('RPC too big')))
         with self.assertRaises(RuntimeError):
