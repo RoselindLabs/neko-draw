@@ -41,6 +41,8 @@ class DrawTask:
         self.stream_id = stream_id
         self.prompt = prompt
         self.display_prompt = prompt
+        self.kind: Literal['draw', 'edit', 'life'] = 'draw'
+        self.started_monotonic = time.monotonic()
         self.user_id = user_id
         self.generation = generation
         self.status: DrawStatus = "queued"

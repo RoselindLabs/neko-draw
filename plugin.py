@@ -22,6 +22,7 @@ from PIL import Image
 from maibot_sdk import API, Command, Field, HookHandler, MaiBotPlugin, PluginConfigBase, Tool
 from maibot_sdk.types import ErrorPolicy, HookMode, HookOrder, ToolParameterInfo, ToolParamType
 from .draw_task import ERROR_DETAIL_LIMIT, DrawTask, error_excerpt
+from .gallery import archive, chat_name
 from .source_images import ImageCache, extract, mime_type, resolve_edit_images
 from .public_http import PublicClient, PublicFetchError, download_public, local_addresses
 from .result_images import MAX_IMAGE_BYTES, decode_image, read_response, validate_image
@@ -202,7 +203,13 @@ class PluginSection(PluginConfigBase):
     __ui_label__ = "插件"
 
     enabled: bool = Field(default=True, description="是否启用插件")
-    config_version: str = Field(default="1.1.0", description="配置版本")
+    config_version: str = Field(default="1.2.0", description="配置版本")
+
+
+class GalleryConfig(PluginConfigBase):
+    __ui_label__ = "图库"
+
+    enabled: bool = Field(default=False, description="本地归档生成结果、缩略图及脱敏提示词")
 
 
 class GeneralConfig(PluginConfigBase):
@@ -300,6 +307,7 @@ class PluginConfig(PluginConfigBase):
     gemini: GeminiConfig = Field(default_factory=GeminiConfig)
     self_portrait: SelfPortraitConfig = Field(default_factory=SelfPortraitConfig)
     life: LifeConfig = Field(default_factory=LifeConfig)
+    gallery: GalleryConfig = Field(default_factory=GalleryConfig)
 
 
 class NekoDraw(MaiBotPlugin):
@@ -316,6 +324,7 @@ class NekoDraw(MaiBotPlugin):
         self._preferred_openai_mode = ""
         self._preferred_openai_edit_mode = ""
         self._image_cache = ImageCache()
+        self._chat_names: Dict[str, str] = {}
         self._life_lock = asyncio.Lock()
         self._life_closed = False
         self._generation = 0
@@ -355,6 +364,12 @@ class NekoDraw(MaiBotPlugin):
         if stream:
             if not self._current(generation) or getattr(self, '_cache_pending', 0) >= MAX_ADMITTED:
                 return
+            if self.config.gallery.enabled and message.get('session_id') == stream:
+                name = chat_name(message)
+                if name:
+                    self._chat_names[stream] = name
+                    if len(self._chat_names) > 512:
+                        self._chat_names.pop(next(iter(self._chat_names)))
             self._cache_pending = getattr(self, '_cache_pending', 0) + 1
             try:
                 images = await image_work(extract, message)
@@ -390,6 +405,7 @@ class NekoDraw(MaiBotPlugin):
                 task.touch("failed", error="插件已卸载，任务取消")
             task.images = []
         self._runners.clear()
+        self._chat_names = {}
         if self._session is not None and not self._session.closed:
             await self._session.close()
         self._session = None
@@ -859,6 +875,7 @@ class NekoDraw(MaiBotPlugin):
                 if not self._current(generation) or not self._life_policy_current(policy):
                     return {'success': False, 'status': 'cancelled'}
                 task = DrawTask(task_id, session, body['prompt'], 'neko.life', generation=generation)
+                task.kind = 'life'
                 task.admission_deadline = deadline
                 task.life_policy = policy
                 task.max_attempts = self.config.general.retry_times + 1
@@ -923,6 +940,20 @@ class NekoDraw(MaiBotPlugin):
         finally:
             self._runners.pop(task.task_id, None)
 
+    async def _archive_result(self, task: DrawTask, image: bytes, provider: str) -> None:
+        try:
+            model = self.config.openai.model if provider == 'openai' else self.config.gemini.model
+            status = await image_work(
+                archive, self.ctx.paths.data_dir, image, int(time.time()), task.kind, model.strip(),
+                task.stream_id, getattr(self, '_chat_names', {}).get(task.stream_id, ''),
+                self._redact(task.display_prompt), int((time.monotonic() - task.started_monotonic) * 1000),
+            )
+        except Exception:
+            # Opening a missing/unwritable database may itself prevent recording last_error.
+            status = 'error'
+        if status:
+            self.ctx.logger.warning('图库未归档：%s', status)
+
     async def _execute_task(self, task: DrawTask) -> str:
         """Settle drawing and delivery before attempting the independent wake."""
         sending = False
@@ -959,6 +990,10 @@ class NekoDraw(MaiBotPlugin):
                 image, provider = await self._generate(task.prompt, task)
                 if not self._current(generation):
                     raise asyncio.CancelledError
+                if self.config.gallery.enabled:
+                    await self._archive_result(task, image, provider)
+                    if not self._current(generation):
+                        raise asyncio.CancelledError
                 sending = True
                 await self._send(image, task.stream_id, task.display_prompt)
             finally:
@@ -1438,6 +1473,7 @@ class NekoDraw(MaiBotPlugin):
                                 aspect_ratio=ratio, aspect_ratio_origin=ratio_origin, source_canvas=canvas,
                                 aspect_ratio_automatic=aspect_ratio is None)
         task.display_prompt = prompt.strip()
+        task.kind = 'edit'
         notice = f"已读取 {source_count} 张聊天源图" + ("，附 1 张角色参考图" if use_self_reference else "")
         return {"success": True, "content": notice + "。" + SUBMITTED_FEEDBACK + task.summary()}
 

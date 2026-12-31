@@ -23,6 +23,8 @@ class PackageTests(unittest.TestCase):
                 (root / name).write_text("DO_NOT_PACKAGE", encoding="utf-8")
             (root / "audio").mkdir()
             (root / "audio/private.wav").write_bytes(b"DO_NOT_READ")
+            (root / "gallery").mkdir()
+            (root / "gallery/gallery.sqlite3").write_bytes(b"DO_NOT_READ")
             output = root / "plugin.zip"
             # No traversal even in fixtures: private audio/config is not scanned.
             with patch.object(Path, "rglob", side_effect=AssertionError("recursive scan")), patch.object(
@@ -30,6 +32,7 @@ class PackageTests(unittest.TestCase):
                 PACKAGE.build(root, output)
             with zipfile.ZipFile(output) as archive:
                 self.assertEqual(sorted(archive.namelist()), sorted(PACKAGE.FILES))
+                self.assertIn('gallery.py', archive.namelist())
                 self.assertTrue(all(b"DO_NOT_" not in archive.read(name) for name in archive.namelist()))
 
     def test_symlinked_source_is_rejected(self):

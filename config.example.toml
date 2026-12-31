@@ -1,6 +1,10 @@
 [plugin]
 enabled = true
-config_version = "1.1.0"
+config_version = "1.2.0"
+
+[gallery]
+# 保存生成结果、缩略图和脱敏提示词到插件私有数据目录。
+enabled = false
 
 [general]
 # 先试哪个。另一个作为失败后的备选；留空表示不备选。

@@ -32,6 +32,7 @@ required = {
     "test_package",
     "test_image_edit",
     "test_gif",
+    "test_gallery",
     "test_self_reference",
 }
 if not required <= groups:
