@@ -229,12 +229,28 @@ class ToolTests(unittest.IsolatedAsyncioTestCase):
     async def test_tool_hints_without_reference_return_to_memory_guidance(self):
         self.bot.config.self_portrait.enabled = False
         definitions = self._tool_definitions()
-        result = await self.bot.configure_planner(session_id='chat', items=[], tool_definitions=definitions)
+        for entry in definitions[1:3]:
+            params = entry['function']['parameters']
+            params['properties'].update(prompt={'type': 'string'}, aspect_ratio={'type': 'string'})
+            params['required'] = ['prompt', 'use_self_reference']
+        original = json.dumps(definitions)
+        items = [{'item_type': 'UserMessageItem', 'parts': [{'type': 'text', 'text': '画你自己在读书'}]}]
+        result = await self.bot.configure_planner(stream_id='chat', items=items, tool_definitions=definitions)
         by_name = {tool['function']['name']: tool['function'] for tool in result['modified_kwargs']['tool_definitions']}
-        self.assertNotIn('query_memory', by_name['neko_draw']['description'])
-        self.assertIn('query_memory', by_name['neko_draw']['parameters']['properties']['use_self_reference']['description'])
-        self.assertIn('保持 false', by_name['neko_edit_image']['parameters']['properties']['use_self_reference']['description'])
-        self.assertEqual(by_name['reply']['description'], 'registered')
+        for name in ('neko_draw', 'neko_edit_image'):
+            self.assertNotIn('use_self_reference', json.dumps(by_name[name]))
+            params = by_name[name]['parameters']
+            self.assertEqual(params['required'], ['prompt'])
+            self.assertTrue(params['properties']['aspect_ratio']['description'])
+        guidance = json.dumps(result['modified_kwargs']['items'])
+        self.assertIn('query_memory', guidance)
+        self.assertNotIn('use_self_reference', guidance)
+        self.assertEqual(by_name['reply'], definitions[0]['function'])
+        self.assertEqual(original, json.dumps(definitions))
+        self.bot.config.self_portrait.enabled = True
+        restored = await self.bot.configure_planner(stream_id='chat', items=[], tool_definitions=definitions)
+        for entry in restored['modified_kwargs']['tool_definitions'][1:3]:
+            self.assertIn('use_self_reference', entry['function']['parameters']['properties'])
 
     async def test_disabled_plugin_and_foreign_definitions_are_left_alone(self):
         definitions = self._tool_definitions()

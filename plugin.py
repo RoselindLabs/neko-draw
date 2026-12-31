@@ -1282,8 +1282,8 @@ class NekoDraw(MaiBotPlugin):
         draw_hint, edit_hint = planner_ratio_hints(self.config)
         reference = self.config.self_portrait.enabled
         hints = {
-            "neko_draw": (DRAW_BRIEF, draw_hint, "画机器人自己时才设 true，附角色外貌参考图。" if reference else "保持 false；自画像先用 query_memory 查外貌。"),
-            "neko_edit_image": (EDIT_BRIEF, edit_hint, "需核对机器人外貌时才设 true；参考图附在最多 3 张聊天源图之后。" if reference else "保持 false；需补机器人外貌时才用 query_memory。"),
+            "neko_draw": (DRAW_BRIEF, draw_hint, "画机器人自己时才设 true，附角色外貌参考图。"),
+            "neko_edit_image": (EDIT_BRIEF, edit_hint, "需核对机器人外貌时才设 true；参考图附在最多 3 张聊天源图之后。"),
         }
         rewritten: List[Any] = []
         changed = False
@@ -1298,23 +1298,24 @@ class NekoDraw(MaiBotPlugin):
             new_function["description"] = brief
             parameters = function.get("parameters")
             properties = parameters.get("properties") if isinstance(parameters, dict) else None
-            flag = properties.get("use_self_reference") if isinstance(properties, dict) else None
-            if isinstance(flag, dict):
+            if isinstance(properties, dict):
+                # 仅修改本轮请求的副本，重新开启参考图后沿用原注册声明。
                 new_parameters = dict(parameters)
                 new_properties = dict(properties)
-                new_flag = dict(flag)
-                new_flag["description"] = flag_hint
-                new_properties["use_self_reference"] = new_flag
+                flag = properties.get("use_self_reference")
+                if not reference:
+                    new_properties.pop("use_self_reference", None)
+                    required = parameters.get("required")
+                    if isinstance(required, list) and "use_self_reference" in required:
+                        new_parameters["required"] = [key for key in required if key != "use_self_reference"]
+                elif isinstance(flag, dict):
+                    new_properties["use_self_reference"] = {**flag, "description": flag_hint}
+                ratio_parameter = properties.get("aspect_ratio")
+                if isinstance(ratio_parameter, dict):
+                    new_properties["aspect_ratio"] = {**ratio_parameter, "description": ratio_hint}
                 new_parameters["properties"] = new_properties
                 new_function["parameters"] = new_parameters
-            ratio_parameter = properties.get("aspect_ratio") if isinstance(properties, dict) else None
-            if isinstance(ratio_parameter, dict):
-                new_parameters = dict(new_function.get("parameters", parameters))
-                new_properties = dict(new_parameters["properties"])
-                new_properties["aspect_ratio"] = {**ratio_parameter, "description": ratio_hint}
-                new_parameters["properties"] = new_properties
-                new_function["parameters"] = new_parameters
-            rewritten.append({"type": "function", "function": new_function})
+            rewritten.append({**tool, "function": new_function})
             changed = True
         if changed:
             kwargs["tool_definitions"] = rewritten
